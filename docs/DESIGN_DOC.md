@@ -1,23 +1,23 @@
 # Final Specification: TimelineGeotag.lrplugin (v1.0.0)
 
 *   **Author:** Inmo Kang (Elephant Architect)
-*   **Status:** Approved (All Goldfish P0/P1/P2 Resolved — Ready for Phase 4 Implementation)
+*   **Status:** Hardened & Verified (Initial EGM Goldfish + 2nd Red-Team Post-Implementation Audit & Hardening — All P0/P1/P2 Resolved)
 *   **Date:** 2026-12-30
 
 --------------------------------------------------------------------------------
 
 ## Overview
 
-`TimelineGeotag.lrplugin`은 Adobe Lightroom Classic(LrC v13~v16+, macOS/Windows)에서 완전 오프라인(네트워크 호출 0건)으로 Google Maps 온디바이스 타임라인(Android `Timeline.json`, iOS `location-history.json`), 구형 Google Takeout `Records.json`, 표준 `.gpx` 트랙 파일을 파싱해 사진 카탈로그에 GPS 좌표와 고도를 기록하는 5개 언어권 6종 로케일(`en`, `ko`, `es`, `ja`, `zh_cn`, `zh_tw`) 플러그인이다.
+`TimelineGeotag.lrplugin`은 Adobe Lightroom Classic(LrC v6~v16+, macOS/Windows; 권장 v13~v16+)에서 완전 오프라인(네트워크 호출 0건)으로 Google Maps 온디바이스 타임라인(Android `Timeline.json`, iOS `location-history.json`), 구형 Google Takeout `Records.json`, 표준 `.gpx` 트랙 파일을 파싱해 사진 카탈로그에 GPS 좌표와 고도를 기록하는 5개 언어권 6종 로케일(`en`, `ko`, `es`, `ja`, `zh_cn`, `zh_tw`) 플러그인이다.
 
-아키텍처는 **경량 Lua 5.1 프론트엔드(`TimelineGeotag.lrplugin/`)**와 **Python 3.9+ 표준 라이브러리 전용 매칭 CLI 엔진(`python/matcher_cli.py`)**으로 분리되며, `locales/{en,ko,es,ja,zh_cn,zh_tw}.json` 단일 정본에서 LrC 정적 번역(`TranslatedStrings_*.txt`)과 런타임 즉시 전환 모듈(`i18n.lua`)을 자동 생성한다.
+아키텍처는 **경량 Lua 5.1 프론트엔드(`TimelineGeotag.lrplugin/`)**와 **Python 3.9+ 표준 라이브러리 전용 매칭 CLI 엔진(`python/matcher_cli.py`)**으로 분리되며, `locales/{en,ko,es,ja,zh_cn,zh_tw}.json`(로케일당 132키) 단일 정본에서 LrC 정적 번역(`TranslatedStrings_*.txt`)과 런타임 즉시 전환 모듈(`i18n.lua`)을 자동 생성한다.
 
-## Resolved Design Contracts (All P0/P1/P2 Fixes Applied)
+## Resolved Design Contracts (Goldfish & 2nd Red-Team Audit Hardening)
 
-### 1. LrC Cocoa Epoch 벽시계 정규화, EXIF 오프셋 보호 및 타임존·시계 오차 수식 (GF-P0-1, GF-P1-4)
+### 1. LrC Cocoa Epoch 벽시계 정규화, EXIF 오프셋 보호/오버라이드 및 타임존·시계 오차 수식 (GF-P0-1, GF-P1-4, RT-P0-3, GF-B-P0-1, GF-B-P1-4)
 
 #### 1.1 Lua 측 촬영 시각 추출 (`GeotagDialog.lua`)
-- `catalog:batchGetRawMetadata(photos, { "dateTimeOriginalISO8601", "dateTimeOriginal", "gps", "isVideo" })`로 대상 사진 메타데이터를 일괄 조회한다.
+- `fetchRawMetadataSafe(catalog, unionPhotos)`가 `LrTasks.pcall`로 `catalog:batchGetRawMetadata(unionPhotos, { "dateTimeOriginalISO8601", "dateTimeOriginal", "gps", "isVideo" })`를 일괄 조회한다. `"dateTimeOriginalISO8601"` 키를 지원하지 않는 구형 LrC 버전에서 호출이 실패하거나 테이블을 반환하지 않으면 자동으로 `{ "dateTimeOriginal", "gps", "isVideo" }` 3키 폴백 조회로 전환한다.
 - **`LrDate.timeToComponents`는 LrC SDK에 존재하지 않으므로 절대 사용하지 않는다.**
 - 각 사진의 촬영 시각 추출 우선순위:
   1. **`dateTimeOriginalISO8601` 존재 시 (1순위, OS 타임존/DST 완전 차단):**
@@ -25,14 +25,19 @@
      - 벽시계 초: `wallCocoa = LrDate.timeFromComponents(y, mo, d, h, mi, s, 0) + frac` (7번째 인자 `0` = UTC 오프셋 0초).
      - 말미 오프셋 문자열이 `"Z"`이면 `exif_tz_offset_sec = 0`, `"[+-]HH:MM"` 또는 `"[+-]HHMM"`이면 해당 정수 초를 `exif_tz_offset_sec`로 함께 Python에 전달한다.
      - 말미 오프셋이 없으면 `exif_tz_offset_sec = nil`(Python이 사용자 선택 `tz_offset_sec` 적용).
-  2. **`dateTimeOriginalISO8601`이 `nil`이고 `dateTimeOriginal` 숫자가 존재할 때 (2순위 폴백):**
-     - `local wallStr = LrDate.timeToUserFormat(rawTime, "%Y-%m-%d %H:%M:%S")`로 OS 로컬 벽시계 문자열을 추출해 `(y, mo, d, h, mi, s)`를 얻고, 소수초 `frac = rawTime - math.floor(rawTime)`를 더해 `wallCocoa = LrDate.timeFromComponents(y, mo, d, h, mi, s, 0) + frac`를 계산한다(`exif_tz_offset_sec = nil`).
+  2. **`dateTimeOriginalISO8601`이 `nil`이고 `dateTimeOriginal` 숫자가 존재할 때 (2순위 폴백, `isGMT = false` 수학적 필수 규약):**
+     - `local okFmt, wallStr = pcall(LrDate.timeToUserFormat, rawTime, "%Y-%m-%d %H:%M:%S", false)`로 **`isGMT = false`를 명시**해 OS 로컬 벽시계 문자열을 복원하고 `(y, mo, d, h, mi, s)`에 소수초 `frac = rawTime - math.floor(rawTime)`를 더해 `wallCocoa = LrDate.timeFromComponents(y, mo, d, h, mi, s, 0) + frac`를 계산한다(`exif_tz_offset_sec = nil`).
+     - **수학적 근거 (`isGMT = false` 필수 이유):** LrC `dateTimeOriginal` 숫자는 EXIF 벽시계 시각을 **호스트 OS 로컬 타임존**으로 해석해 인코딩한 Cocoa UTC 초다(예: 파리 14:00:00 촬영본을 서울 KST `+09:00` PC에서 읽으면 `05:00:00Z`). `isGMT = false`로 포맷해야 호스트 OS 오프셋(`+09:00`)이 정확히 역변환되어 진짜 카메라 벽시계 `"14:00:00"`이 복원되고, 이어 `timeFromComponents(..., 0)`이 호스트 무관 벽시계 초를 만든 뒤 Python이 사용자 `tz_offset_sec`을 단 1회 차감한다. 반대로 `isGMT = true`를 전달하면 `timeToUserFormat(..., true)` → `timeFromComponents(..., 0)`이 항등함수가 되어 호스트 OS 오프셋이 잔류하고 타임존이 2중 차감되는 치명적 오차가 발생하므로 금지한다.
      - 한계 고지: EXIF에 오프셋이 없고 `dateTimeOriginalISO8601`도 없는 극소수 구형 카탈로그 항목에서 OS DST 전환 시각(1년에 1시간)에는 OS 로컬 시간 해석 한계가 존재할 수 있음을 README에 명시한다.
   3. 둘 다 없으면 `capture_time_cocoa = nil` → Python이 `UNMATCHED (NO_CAPTURE_TIME)` 반환.
 
-#### 1.2 Python 측 UTC 변환 수식 (`python/matcher_cli.py`)
+#### 1.2 Python 측 UTC 변환 수식 & `override_exif_tz` 계약 (`python/matcher_cli.py`)
 - 상수: `UNIX_EPOCH_OFFSET = 978307200` (2001-01-01T00:00:00Z).
-- 유효 타임존 오프셋: 사진에 `exif_tz_offset_sec`가 명시되어 있으면 `effective_tz = exif_tz_offset_sec`, 아니면 사용자 설정 `tz_offset_sec`.
+- 유효 타임존 오프셋 결정 (`config.override_exif_tz`, 기본값 `false`):
+  - `effective_tz = tz_offset_sec if (override_exif_tz or exif_tz_val is None) else int(round(exif_tz_val))`
+  - `override_exif_tz = false` (기본): 사진에 `exif_tz_offset_sec`가 명시되어 있으면 사진별 내장 EXIF 오프셋을 존중하고, 없을 때만 사용자 선택 `tz_offset_sec` 적용.
+  - `override_exif_tz = true` (강제 오버라이드): 내장 EXIF 오프셋(해외 여행 중 카메라 타임존 미변경으로 잘못 기록된 `OffsetTimeOriginal`이나 LrC가 임의 부여한 `"Z"` UTC 오프셋 포함)을 무시하고 사용자 선택 `tz_offset_sec`을 강제 적용해 사진을 구제한다.
+  - Lua는 항상 순수 벽시계 `capture_time_cocoa`와 원본 `exif_tz_offset_sec` 및 `config.override_exif_tz`를 그대로 전달하며, 유효 오프셋 선택과 UTC 변환은 Python 단일 경로에서 수행한다(`_validate_and_extract_config` 8-tuple의 index `6`이 `override_exif_tz: bool`, 비-bool 전달 시 `INVALID_INPUT`).
 - **시계 오차 부호 규약:** `T_actual = T_camera + clock_drift_sec`
   - 카메라 시계가 실제보다 **느리면 양수(`+`)** (예: 실제 10:02:15, 카메라 10:00:00 → `+02:15` → `+135s`).
   - 카메라 시계가 실제보다 **빠르면 음수(`-`)** (예: 실제 09:58:30, 카메라 10:00:00 → `-01:30` → `-90s`).
@@ -77,12 +82,15 @@
   - `"37.4923, 127.0142"`
   - `dict`: `latLng` / `LatLng`, `latitude`+`longitude`, `latitudeE7`+`longitudeE7` (`/ 1e7`)
   - 검증: `math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0`.
-- **세부 포맷 규칙:**
+- **세부 포맷 규칙 및 저품질 셀타워(`CELL`) 방어 (RT-P1-2, GF-B-P1-3):**
+  - **저품질 신호 소스 집합 (`_LOW_QUALITY_SIGNAL_SOURCES`):** `{"CELL", "CELL_TOWER", "CELLULAR"}` (대문자 정규화; `position.source` 우선, 없으면 상위 `signal.source` 참조).
+    - Android `rawSignals[]`와 Legacy `Records.json` 모두에서 소스가 저품질 집합에 속하면 보고된 `accuracy` 값과 무관하게 **Tier 1 (`hp_raw`) 편입을 원천 배제**한다.
+    - Tier 3 (`path_raw`) 편입 시에도 정렬 키를 `acc_sort = math.inf`로 강등한다. 이로써 (1) `visit` 체류 구간 내부에서 Tier 2(`TIER2_VISIT`)가 `CELL`에 역전되는 현상 0건, (2) 동일 초에 `GPS`와 `CELL`이 공존하면 `GPS`가 `acc_sort` 우위로 승리, (3) `visit`·`GPS`가 전혀 없는 구간에서만 최후 보간 보조점으로 활용된다.
   - **Android `Timeline.json`:**
-    - `semanticSegments[]`: `visit` → `topCandidate.placeLocation` (dict `latLng` 또는 string), `probability` (float 변환 실패/부재 시 `0.0`), `startTime <= endTime` 검증(`start_ts > end_ts`면 `skipped_segments += 1`). `timelinePath[]` → `point`, `time` 또는 `durationMinutesOffsetFromStartTime` (부모 `startTime + float(min) * 60`). `activity` → `start`/`end` 좌표를 `startTime`/`endTime` 경로점으로 보조 추가. `timelineMemory`·`parking` 등 위치 없는 정상 세그먼트는 `ignored_non_location += 1`.
-    - `rawSignals[]`: `position` 키가 없으면(`wifiScan`, `activityRecord`) `ignored_non_location += 1`. `position` 내 `LatLng`/`latLng`, `accuracyMeters` 또는 `accuracyMm / 1000.0`, `altitudeMeters`/`altitude`, `timestamp`(또는 상위 `signal.timestamp`). `accuracy is not None and 0 <= accuracy <= max_accuracy_meters`일 때만 Tier 1 + Tier 3 편입; 그 외 유효 좌표는 Tier 3 편입.
-  - **iOS `location-history.json`:** 루트 list 또는 dict 세그먼트 배열 처리. `visit.topCandidate.placeLocation`이 `"geo:..."` 직접 문자열이어도 파싱, `probability` 문자열(`"0.85"`) float 변환, `timelinePath[].durationMinutesOffsetFromStartTime` 문자열/숫자/음수 모두 처리.
-  - **Legacy `Records.json`:** `locations[]`의 `latitudeE7`/`longitudeE7`, `timestamp`(ISO) 또는 `timestampMs`(str/int ms `/ 1000.0`), `accuracy`(m), `altitude`(m). `accuracy is not None and 0 <= accuracy <= max_accuracy_meters` → Tier 1 + Tier 3; 그 외 → Tier 3.
+    - `semanticSegments[]`: `visit` → `topCandidate.placeLocation` (dict `latLng` 또는 string) 파싱 후 좌표가 없으면 `visit.placeLocation`으로 폴백(`if coords is None: coords = parse_latlng(visit_obj.get("placeLocation"))`). `placeVisit` 구간 시간 판정은 `0.0 or` 대신 명시적 `is None` 체크 적용. `probability` (float 변환 실패/부재 시 `0.0`), `startTime <= endTime` 검증(`start_ts > end_ts`면 `skipped_segments += 1`). `timelinePath[]` → `point`, `time` 또는 `durationMinutesOffsetFromStartTime` (부모 `startTime + float(min) * 60`). `activity` → `start`/`end` 좌표를 `startTime`/`endTime` 경로점으로 보조 추가. `timelineMemory`·`parking` 등 위치 없는 정상 세그먼트는 `ignored_non_location += 1`.
+    - `rawSignals[]`: `position` 키가 없으면(`wifiScan`, `activityRecord`) `ignored_non_location += 1`. `position` 내 `LatLng`/`latLng`, `accuracyMeters` 또는 `accuracyMm / 1000.0`, `altitudeMeters`/`altitude`, `timestamp`(또는 상위 `signal.timestamp`). 비저품질(`not is_low_quality_source`)이면서 `accuracy is not None and 0 <= accuracy <= max_accuracy_meters`일 때만 Tier 1(`hp_raw`) + Tier 3(`path_raw`) 편입; 그 외 유효 좌표는 Tier 3 편입(저품질 `CELL*` 소스는 `acc_sort = math.inf` 강등).
+  - **iOS `location-history.json`:** 루트 list 또는 dict 세그먼트 배열 처리. `visit.topCandidate.placeLocation`(또는 `visit.placeLocation` 폴백)이 `"geo:..."` 직접 문자열이어도 파싱, `probability` 문자열(`"0.85"`) float 변환, `timelinePath[].durationMinutesOffsetFromStartTime` 문자열/숫자/음수/소수(`"-2.5"`, `"12.75"`) 모두 처리.
+  - **Legacy `Records.json`:** `locations[]`의 `latitudeE7`/`longitudeE7`, `timestamp`(ISO) 또는 `timestampMs`(str/int ms `/ 1000.0`), `accuracy`(m), `altitude`(m), `source`. 비저품질(`not is_low_quality_source`)이면서 `accuracy is not None and 0 <= accuracy <= max_accuracy_meters` → Tier 1 + Tier 3; 그 외(및 `CELL`/`CELL_TOWER`/`CELLULAR` 강등분) → Tier 3(`CELL*`는 `acc_sort = math.inf`).
   - **`.gpx`:** `ET.iterparse(f, events=("start", "end"))`로 `root` 참조 확보 후 로컬 태그명 `trkpt` 파싱(`lat`, `lon`, 자식 `ele`, `time`). `<trkpt>`는 GPS 트랙이므로 Tier 1 + Tier 3 모두 편입. 각 `trkpt` 완료 후 `elem.clear()`, `<trkseg>` 완료 후 `root.clear()`로 메모리 회수. `<rtept>`/`<wpt>`는 트랙이 아니므로 무시.
 - **메모리 전략 (`TimelineIndex` 단일화 — GF-P0-6, GF-P2-1):**
   - `json.load()` 파싱 직후 `del data`로 원본 파이썬 dict/list를 즉시 해제한다(100MB JSON 로드 시 피크 RAM 약 5~8배 점유 후 즉시 회수).
@@ -116,16 +124,17 @@
     (`|lon2 - lon1| == 180.0`일 때는 `delta = lon2 - lon1` 그대로 결정론적 진행.)
   - 고도 보간: **양 끝점 모두 유한 숫자(`not math.isnan(a1) and not math.isnan(a2)`)일 때만 선형 보간**, 한쪽이라도 결측(`NaN`)이면 `None` 반환. 음수 고도(예: `-400.0`m) 정상 허용. 단일 포인트 정확 일치/스냅 시 해당 포인트 고도가 유한하면 그대로 반환.
 - **Tier 1 (`TIER1_HIGH_PRECISION`):**
+  - 대상 포인트: 고품질 원시 GPS 신호(`hp_raw`, GPX `<trkpt>` 포함). Android 및 Legacy의 저품질 `CELL`/`CELL_TOWER`/`CELLULAR` 신호는 `hp_raw`에서 원천 배제된다.
   - 유효 창: `effective_hp_window = min(300.0, max_gap_minutes * 60.0)`.
   - `hp_ts`에서 `bisect_left`로 `p_prev (t <= T_utc)`와 `p_next (t >= T_utc)` 탐색.
   - 정확 일치(`t == T_utc`) → 해당 포인트 즉시 반환(`gap_sec = 0.0`).
   - 양쪽 모두 존재하고 `T_utc - p_prev.t <= effective_hp_window` AND `p_next.t - T_utc <= effective_hp_window` AND `(p_next.t - p_prev.t) <= max_gap_minutes * 60.0` → 선형 보간 반환.
   - 한쪽만 `effective_hp_window` 이내일 때: `T_utc`가 유효 `visit` 구간(Tier 2) 내부가 **아니면** 최근접 Tier 1 포인트 스냅; `visit` 구간 내부라면 단측 스냅이 5분 전 외부 도로 좌표로 튀는 것을 막기 위해 **단측 거리 ≤ 60초일 때만 Tier 1 스냅, 60초 초과 시 Tier 2 체류 좌표 우선**으로 충돌 해소(GF-P0-3 반영!).
 - **Tier 2 (`TIER2_VISIT`):**
-  - `visit_starts`에서 `bisect_right(visit_starts, T_utc) - 1`부터 역방향으로 `visit_prefix_max_ends[idx] >= T_utc`인 동안 `start_ts <= T_utc <= end_ts` 후보 수집(비중첩 일반 $O(\log N)$, 최악 $O(N)$).
+  - `visit_starts`에서 `bisect_right(visit_starts, T_utc) - 1`부터 역방향으로 `visit_prefix_max_ends[idx] >= T_utc`인 동안 `start_ts <= T_utc <= end_ts` 후보 수집(비중첩 일반 $O(\log N)$, 최악 $O(N)$). `visit.topCandidate.placeLocation`이 없으면 `visit.placeLocation` 폴백 좌표를 사용한다.
   - 다중 중첩 시 `(-probability, end_ts - start_ts, start_ts)` 오름차순으로 가장 신뢰도 높고 구체적인(짧은) 체류 구간 선택.
 - **Tier 3 (`TIER3_PATH_INTERP`):**
-  - `path_ts`에서 `p_prev (t <= T_utc)`와 `p_next (t >= T_utc)` 탐색.
+  - `path_ts`에서 `p_prev (t <= T_utc)`와 `p_next (t >= T_utc)` 탐색(`CELL`/`CELL_TOWER`/`CELLULAR` 신호는 `acc_sort = math.inf`로 강등되어 동일 시각 GPS 신호에 항상 양보하며, Tier 2 체류 구간에도 우선하지 못한다).
   - 정확 일치 → 즉시 반환.
   - 양쪽 모두 존재하고 `(p_next.t - p_prev.t) <= max_gap_minutes * 60.0` → 선형 보간 반환.
   - 한쪽이라도 없으면(타임라인 시작 전/종료 후) 외삽 금지 → Tier 4 (`UNMATCHED`, `reason = "OUT_OF_RANGE"`).
@@ -150,6 +159,7 @@
       "max_gap_minutes": 120,
       "max_accuracy_meters": 65,
       "skip_existing_gps": true,
+      "override_exif_tz": false,
       "dry_run": true
     },
     "photos": [
@@ -244,8 +254,12 @@
 
 ---
 
-### 6. `PythonRunner.lua` 크로스플랫폼 탐색 & 안전 IPC (GF-P0-4, GF-P1-3)
+### 6. `PythonRunner.lua` 크로스플랫폼 탐색, Zero `os.*` 샌드박스 준수 & 안전 IPC (GF-P0-4, GF-P1-3, RT-P0-2, RT-P1-4, GF-B-P1-1, GF-B-P2-1)
 
+- **Zero `os.*` 샌드박스 준수 & Yield-Safe 공용 래퍼 (`safeCall`):**
+  - LrC Lua 5.1 샌드박스에서 차단될 수 있는 `os.*` 호출(`os.remove`, `os.getenv` 등)을 **전면 제거**한다.
+  - 공용 `safeCall(fn, ...)` 헬퍼가 `LrTasks.canYield()`이면 `LrTasks.pcall`, 비동기 태스크 외부이면 `pcall`로 위임해 Yield 경계 안전성과 동기 호환성을 동시에 보장한다.
+  - 임시 파일 삭제(`safeDeleteFile`)는 `safeCall(LrFileUtils.delete, path)` 단독 사용한다.
 - 후보 구조체: `{ exe = "...", args = { ... }, checkExists = true|false }`:
   - 최우선: `prefs.pythonPath` (사용자 지정 시).
   - macOS (`MAC_ENV`):
@@ -260,53 +274,73 @@
     3. `{ exe = "python", args = {}, checkExists = false }`
 - 프로브 검증: 임시 probe 출력 파일(UUID)에 `<cmd> -X utf8 -c "import sys; print('TIMELINE_GEOTAG_PY_OK' if sys.version_info >= (3, 9) else 'OLD')" > "<probeOut>" 2>&1 < /dev/null` (Windows는 `< NUL`) 실행 후 **exit code == 0 AND 출력 파일에 `TIMELINE_GEOTAG_PY_OK` 포함** 시에만 채택(Windows Store `9009` 스텁 및 3.8 이하 즉시 배제).
 - Windows 실행 규약: `cmd.exe /c` 외곽 따옴표 벗김 방지를 위해 전체 명령을 `'"chcp 65001 >NUL && ' .. innerCmd .. '"' `로 래핑하고, 타임라인 경로는 CLI 인자가 아니라 UTF-8 `in.json` 내부로만 전달.
-- 임시 디렉터리 안전 확보: `LrPathUtils.getStandardFilePath("temp")`에 `LrUUID.generateUUID()` 기반 파일 생성 시도 → Windows 비ASCII 사용자명 등으로 `io.open` 실패 시 `os.getenv("SystemRoot") .. "\\Temp"` ASCII 폴백 시도 → 모든 임시 파일(`in`, `out`, `err`, `probe`)은 `LrFunctionContext.callWithContext`의 `addCleanupHandler` + `pcall`로 예외 시에도 100% 삭제.
-- `matcher_cli.py` 경로 탐색: `_PLUGIN.path/python/matcher_cli.py` 우선 → 없으면 `_PLUGIN.path/../python/matcher_cli.py`.
+- **Unicode-Safe 읽기 & Windows 정적 ASCII 임시 디렉터리 폴백 (`readTextFile` / `writeTempFileWithFallback`):**
+  - **읽기 우선순위 (`readTextFile`):** Unicode 안전 C++ API인 `safeCall(LrFileUtils.readFile, path)`를 **1순위**로 시도하고, 실패/`nil` 시에만 `io.open(path, "rb")`로 폴백한다.
+  - **쓰기 폴백 & 왕복 검증 (`writeTempFileWithFallback`):** LrC SDK에 파일 쓰기 API(`LrFileUtils.writeFile`)가 없으므로 `io.open(path, "wb")`를 사용하되, 1순위 `LrPathUtils.getStandardFilePath("temp")`에 `tg_<kind>_<uuid>.*` 작성 직후 `readTextFile` 왕복 검증을 수행한다. Windows 비ASCII 사용자명 등으로 실패하면 `os.getenv` 대신 정적 ASCII 후보 목록 `WINDOWS_FALLBACK_TEMP_DIRS` (`C:\Users\Public\Documents`, `C:\Windows\Temp`, `C:\Users\Public`, `C:\ProgramData`, `C:\Temp`)를 순서대로 시도하며 각 후보마다 직접 쓰기 + `readTextFile` 왕복 검증(실패 잔여 파일은 즉시 `safeDeleteFile` 삭제)을 수행한다. 전 후보 실패 시 Fail-Closed로 `TEMP_WRITE_ERROR`를 반환한다.
+  - 모든 임시 파일(`in`, `out`, `err`, `probe`)은 `LrFunctionContext.callWithContext`의 `addCleanupHandler` + `safeDeleteFile`로 예외 시에도 100% 삭제한다.
+- **`resolveMatcherScript` 경로 표준화 및 루트 가드:**
+  - `_PLUGIN.path`에 `safeCall(LrPathUtils.standardizePath, pluginPath)`를 적용(실패/`nil` 시 원본 유지)한 뒤, 루트 경로 보호 조건(`#clean > 1 and not string.match(clean, "^[A-Za-z]:[/\\]$")`) 하에 말미 `/`/`\`를 제거한다.
+  - 1순위: `<clean>/python/matcher_cli.py` (ZIP 배포본), 2순위: `<LrPathUtils.parent(clean)>/python/matcher_cli.py` (개발 체크아웃 직결 등록).
 
 ---
 
-### 7. `GeotagDialog.lua` UI/UX, 트랜잭션 & 런타임 언어 전환 (GF-P0-5, GF-P1-3, GF-P1-4, GF-P1-5)
+### 7. `GeotagDialog.lua` & `PluginInfoProvider.lua` UI/UX, Yield-Safety, 트랜잭션 & 런타임 언어 전환 (GF-P0-5, GF-P1-3, GF-P1-4, GF-P1-5, RT-P0-1, C2-04, GF-B-P1-2)
 
+- **전면 `LrTasks.pcall` Yield-Safety (Lua 5.1 C-call 경계 크래시 원천 차단):**
+  - 비동기 태스크 및 LrC SDK yielding 호출을 감싸는 모든 보호 블록(`GeotagDialog.lua`의 `runGeotagDialog`, `onPreviewAction`, `onApplyAction`, `fetchRawMetadataSafe`, `photo:setRawMetadata("gps" / "gpsAltitude")`, 그리고 `PluginInfoProvider.lua`의 `onTestPython` 태스크 본문 전체)에 표준 `pcall` 대신 **`LrTasks.pcall`**을 사용한다.
+  - 비-Yield 순수 Lua/C 호출(`LocaleSafeJson.encode/decode`, `LrDate.*`, `LOC`)만 동기 UI 콜백 안전성을 위해 표준 `pcall`을 유지한다.
 - **진입 가드:** `targetPhotos` 및 `allPhotos`가 모두 0장이면 로컬라이즈드 안내 후 즉시 종료.
 - **대상 스코프 선택:** `allPhotos` 중 선택 사진이 1장뿐이거나(`#selected == 1 and #all > 1`) 부분 선택 시, 라디오 버튼으로 **"선택한 사진 N장"** vs **"현재 표시된 전체 사진 M장"** 명확 선택 + 선택 변경 시 촬영 시각 범위(최초~최종 벽시계 시각 및 동영상 제외 장수) 즉시 재계산.
 - **동영상 및 `has_gps` 판정:**
   - `isVideo == true` 항목은 매칭 대상에서 사전 제외(`skippedVideoCount` 표시).
   - `has_gps`: `type(gps) == "table" and type(gps.latitude) == "number" and type(gps.longitude) == "number" and gps.latitude == gps.latitude and gps.longitude == gps.longitude`.
-- **표준 38개 타임존 오프셋 목록:** `UTC-12:00` ~ `UTC+14:00` (30분/45분 오프셋 전부 포함: `-09:30`, `-03:30`, `+03:30`, `+04:30`, `+05:30`, `+05:45`, `+06:30`, `+08:45`, `+09:30`, `+10:30`, `+12:45`, `+13:00`, `+14:00`). 기본값은 저장된 `prefs.tzOffset` 또는 OS 현재 `LrDate.timeZone()` 근사값.
+- **표준 38개 타임존 오프셋 목록 & `overrideExifTz` 체크박스:**
+  - `UTC-12:00` ~ `UTC+14:00` (30분/45분 오프셋 전부 포함: `-09:30`, `-03:30`, `+03:30`, `+04:30`, `+05:30`, `+05:45`, `+06:30`, `+08:45`, `+09:30`, `+10:30`, `+12:45`, `+13:00`, `+14:00`). 기본값은 저장된 `prefs.tzOffset` 또는 OS 현재 `LrDate.timeZone()` 근사값.
+  - Section 3에 **EXIF Timezone Override** 체크박스(`overrideExifTz`, 기본값 `false`, `PluginInit.lua` 초기화)를 제공하며, 상태 동기화·`paramKeys` Stale 무효화·`computeFingerprint`·`prefs.overrideExifTz` 영속 저장·IPC `config.override_exif_tz`까지 전 8개 연동 지점을 일관 연결한다.
 - **UI 수치 입력 검증:** `maxGapMinutes` (`1 ~ 1440`) 및 `maxAccuracyMeters` (`1 ~ 1000`)는 쉼표(`,`) 입력도 `.`으로 정규화해 `LocaleSafeJson.safeToNumber`로 파싱·검증.
 - **스페인어 텍스트 팽창 & 런타임 즉시 언어 전환:**
   - 모든 폼 라벨에 `width = LrView.share("label_width")` 적용(고정 픽셀 폭 전면 금지).
-  - 언어 드롭다운 변경 시 현재 입력 상태(`state`: 파일 경로, 타임존, 시계 오차, 간격, 정확도, 기존 GPS 보호, 스코프, 마지막 미리보기 결과)를 유지한 채 `LrDialogs.stopModalWithResult(contents, "reopen_locale")`로 모달을 즉시 재생성해 창 제목·그룹 박스 제목·`LrView.share("label_width")`까지 완벽 재계산.
-- **비동기 실행, 잠금 및 Stale Preview 무효화:**
+  - 언어 드롭다운 변경 시 현재 입력 상태(`state`: 파일 경로, 타임존, `overrideExifTz`, 시계 오차, 간격, 정확도, 기존 GPS 보호, 스코프, 마지막 미리보기 결과)를 유지한 채 `LrDialogs.stopModalWithResult(contents, "reopen_locale")`로 모달을 즉시 재생성해 창 제목·그룹 박스 제목·`LrView.share("label_width")`까지 완벽 재계산.
+- **비동기 실행, `dialogClosed` 수명 가드 & Stale Preview 무효화:**
   - 1단계(Preview) / 2단계(Apply) 버튼 액션은 반드시 `LrTasks.startAsyncTask`로 래핑하고 `props.isBusy`로 실행 중 컨트롤 잠금.
+  - `presentSingleDialog` 내 `local dialogClosed = false` 및 `dlgContext:addCleanupHandler(function() dialogClosed = true end)`를 등록한다. `onPreviewAction`/`onApplyAction`에서 `PythonRunner.runMatcher` 반환 직후 `if dialogClosed then return end`로 이미 닫힌 모달에 대한 `props` 갱신·`LrDialogs.confirm`·`withWriteAccessDo`·`LrDialogs.message` 호출을 즉시 차단하며, 종료 시에도 `if not dialogClosed then setBusy(false) end`로 보호한다.
   - 파라미터 변경 시 `previewFingerprint`를 비교해 불일치하면 캐시된 미리보기를 무효화(상태 안내 갱신). 2단계 Apply 클릭 시 캐시가 최신이면 그대로 적용, 무효화/미실행 상태면 최신 파라미터로 `matcher_cli.py`를 자동 실행 후 적용.
-- **단독 트랜잭션 GPS 쓰기 (Undo 버그 방지):**
-  - `LrProgressScope` 생성 후 `catalog:withWriteAccessDo(actionName, function(context) ... end, { timeout = 30 })` 내부에서 오직:
-    - `photo:setRawMetadata("gps", { latitude = m.lat, longitude = m.lon })`
-    - `if m.alt ~= nil then photo:setRawMetadata("gpsAltitude", m.alt) end`
-  - 각 쓰기는 `pcall`로 개별 보호하고, `progressScope:isCanceled()` 감지 시 루프를 중단하며 이미 기록된 `appliedCount`와 취소 상태를 정확히 보고(부분 커밋 정책 명시).
+- **단독 트랜잭션 GPS 쓰기, `ApplyProgress` 자동 해제 & 대량 쓰기 응답성 (Undo 버그 방지):**
+  - 카탈로그 쓰기 진행률 바는 반드시 `LrFunctionContext.callWithContext("TimelineGeotag.ApplyProgress", function(progressCtx) ... LrProgressScope({ title = ..., functionContext = progressCtx }) ... end)` 내부에서 생성해 예외 발생 시에도 프로그레스 스코프가 100% 자동 종료되도록 보장한다.
+  - 단일 `catalog:withWriteAccessDo(actionName, function(context) ... end, { timeout = 30 })` 내부에서 오직:
+    - `LrTasks.pcall(entry.photo.setRawMetadata, entry.photo, "gps", { latitude = m.lat, longitude = m.lon })`
+    - `if m.alt ~= nil then LrTasks.pcall(entry.photo.setRawMetadata, entry.photo, "gpsAltitude", m.alt) end`
+  - **UI 기아 방지 및 진행률 스로틀링:** `WRITE_YIELD_INTERVAL = 25` (매 25장마다 `LrTasks.yield()` 호출해 UI 응답성과 Cancel 감지를 보장) 및 `WRITE_CAPTION_INTERVAL = 20` (`i == 1`, `i == total`, 또는 `i % 20 == 0`일 때만 `progressScope:setCaption` 갱신).
+  - **Cancel 부분 커밋 계약:** 루프 도중 `progressScope:isCanceled()` 감지 시 즉시 탈출하며, 이미 기록된 `appliedCount`장은 단일 Undo 단위로 부분 커밋된 상태로 남고 `Status/ApplyCanceled` 안내(기록 수 및 `Edit > Undo` 안내)를 표시한다.
   - `withWriteAccessDo` 반환값이 `"executed"`가 아니면(`"aborted"` 등) 타임아웃/락 실패 에러를 사용자에게 명확히 보고.
 
 ---
 
-### 8. 6종 로케일 SSOT & 빌드/검증/패키징 (`locales/*.json`, `scripts/*`) (GF-P1-4, GF-P2-2)
+### 8. 6종 로케일 SSOT & 빌드/검증/패키징 (`locales/*.json`, `scripts/*`) (GF-P1-4, GF-P2-2, RT-P0-4, RT-P2-1, RT-P2-2, GF-B-P0-2, GF-B-P0-3)
 
-- **Flat 키 규격:** `locales/{en,ko,es,ja,zh_cn,zh_tw}.json`은 Flat 키(`"Section/Key"`) JSON 객체.
+- **Flat 키 규격 (로케일당 132키):** `locales/{en,ko,es,ja,zh_cn,zh_tw}.json`은 Flat 키(`"Section/Key"`) JSON 객체이며 6종 모두 132키(`Dialog/OverrideExifTzLabel`, `Dialog/OverrideExifTzCheckbox`, `Dialog/OverrideExifTzHelp` 포함) 1:1 일치한다.
   - `es.json`에 스페인(`Ajustes` / `Cronología`)과 중남미(`Configuración` / `Rutas`) 메뉴 용어 병기.
   - `Info.lua`에서 사용하는 `Plugin/*`, `Menu/*` 키에는 `{placeholder}` 금지.
-- **`scripts/build_locales.py`:**
-  - 6종 JSON 키 집합 100% 일치 + `{placeholder}` 집합 100% 일치 + 빈 문자열 0건 Fail-Closed 검증.
-  - 생성: `TimelineGeotag.lrplugin/TranslatedStrings_{en,ko,es,ja,zh_cn,zh_tw}.txt` (UTF-8, `"`, `\`, `\n` 이스케이프) 및 `TimelineGeotag.lrplugin/i18n.lua` (`i18n.detectLrLocale()` 폴백 `"en"`, `i18n.t` 함수형 `string.gsub` `%` 안전 치환).
-  - `--check` 플래그로 디스크 산출물과 바이트 1:1 멱등성 검증.
-- **`scripts/verify_lua.py` (Fail-Closed exit 1):**
+- **`scripts/build_locales.py` (Adobe ZString 5단계 이스케이프 & `\^[0-9]` 거부):**
+  - 6종 JSON 키 집합 100% 일치 + `{placeholder}` 집합 100% 일치 + 빈 문자열 0건 + **`\^[0-9]`(`^0`..`^9`) 패턴 포함 시 Fail-Closed 거부**(Adobe ZString 위치 플레이스홀더와 `i18n.lua` `{name}` 보간 충돌 원천 차단).
+  - `escape_lrc_string(value)` 확정 5단계 이스케이프 순서: `\` → `\\`, `"` → `\"`, `^` → `^^`, `\n` → `^n`, `\t` → `^t`.
+  - 생성: `TimelineGeotag.lrplugin/TranslatedStrings_{en,ko,es,ja,zh_cn,zh_tw}.txt` (6종, UTF-8) 및 `TimelineGeotag.lrplugin/i18n.lua` (1종, `i18n.detectLrLocale()` 폴백 `"en"`, `i18n.t` 함수형 `string.gsub` `%` 안전 치환).
+  - `--check` 플래그로 7개 산출물 전체의 디스크 바이트 1:1 멱등성 검증.
+- **`scripts/verify_lua.py` (업그레이드 LrC Lua 5.1 샌드박스 정적 분석기, Fail-Closed exit 1):**
   1. 모든 `.lua` 파일 문자열/주석 인식 렉서로 괄호(`()`, `{}`, `[]`) 및 블록(`function`/`if`/`for`/`while`/`do` ↔ `end`, `repeat` ↔ `until`) 균형 검증.
-  2. `LOC "$$$/TimelineGeotag/<key>=..."`의 모든 키가 `locales/en.json`에 실존하는지 검증.
-  3. `GeotagDialog.lua`에서 폼 라벨 고정 픽셀 폭(`width = <숫자>`) 금지 및 `LrView.share("label_width")` 존재 확인.
-  4. `LocaleSafeJson.lua` 외 파일에서 부동소수 `string.format("%...f")` 또는 무방어 `tonumber(` 직접 사용 차단(정수 `%d` 및 명시적 주석 허용 라인 제외).
-  5. `GeotagDialog.lua`에서 `LrDate.timeToComponents` 금지 및 `withWriteAccessDo` 내부 비-GPS `setRawMetadata` 호출 금지 확인.
-  6. 시스템에 `luac`가 있으면 `luac -p` 병행 실행.
+  2. **Lua 5.2+ 금지 문법/이스케이프 차단:** 단문자열 렉싱 시 `\x`, `\u`, `\z` 차단(주석/롱 스트링 오탐 없음) 및 `goto`, `table.unpack`, `bit32`, `utf8.`, 연속 연산자 `<<`, `>>`, `//`, `::`, 불법 문자 `&`, `|`, 단독 `~`(`~=` 허용) 차단.
+  3. **LrC 샌드박스 금지 전역 차단:** `os.*`(전면 차단), `io.popen`, `package.*`, `debug.*`, `dofile`, `loadfile`, `setfenv`, `getfenv`.
+  4. **Yield-Unsafe `pcall`/`xpcall` 차단:** `LrTasks.pcall` 외 `pcall(...)`, `_G.pcall(...)`, `xpcall(...)` 인자 트리 내 yielding 심볼(`getTargetPhotos`, `getMultipleSelectedOrAllPhotos`, `batchGetRawMetadata`, `batchGetFormattedMetadata`, `withWriteAccessDo`, `setRawMetadata`, `execute`, `presentModalDialog`, `confirm`, `message`, `yield`, `sleep`, `runMatcher`, `findPython`) 등장 시 FAIL.
+  5. **`LrDate.timeToUserFormat` `isGMT` 명시 검증:** 모든 호출에 3번째 boolean 인자 명시 필수(`GeotagDialog.lua`의 `dateTimeOriginal` 복원 호출은 `false` 강제).
+  6. **`string.gsub` / `:gsub` 치환 안전성 검증:** 치환 인자가 함수 리터럴, 선언된 함수 식별자, 테이블 리터럴, `*_REPL` 사전 이스케이프 상수, 또는 안전 문자열 리터럴(비유효 `%` 캡처 없음)인지 검증.
+  7. `LOC "$$$/TimelineGeotag/<key>=..."` 및 `i18n.t("<key>")`의 모든 키가 `locales/en.json`에 실존하는지 검증 + **Adobe ZString `TranslatedStrings_*.txt` 문자 상태 머신 검증**(원시 탭/개행/미이스케이프 `"` 금지, 허용된 `^` 이스케이프 외 및 `^0`..`^9` 금지, 모든 키가 `locales/en.json`에 실존).
+  8. `GeotagDialog.lua`에서 폼 라벨 고정 픽셀 폭(`width = <숫자>`) 금지 및 `LrView.share("label_width")` 존재 확인.
+  9. `LocaleSafeJson.lua` 외 파일에서 부동소수 `string.format("%...f")` 또는 무방어 `tonumber(` 직접 사용 차단(정수 `%d` 및 명시적 주석 허용 라인 제외).
+  10. `GeotagDialog.lua`에서 `LrDate.timeToComponents` 금지, `withWriteAccessDo` 내부 비-GPS `setRawMetadata` 호출 금지, 오프라인 계약(`LrHttp`/`LrSocket` 금지) 검증.
+  11. **SSOT Anti-Drift 검증:** `python/matcher_cli.py` 존재 필수, 워킹트리에 `TimelineGeotag.lrplugin/python/matcher_cli.py` 사본 존재 시 즉시 FAIL(배포 번들링은 `package_release.sh` 전용).
+  12. 시스템에 `luac`가 있으면 `luac -p` 병행 실행.
 - **`scripts/package_release.sh`:**
-  - `Info.lua`에서 `VERSION` 추출(`1.0.0`) → `build_locales.py --check`, `unittest`, `verify_lua.py` 통과 확인 → 임시 스테이징에 `TimelineGeotag.lrplugin/` + `TimelineGeotag.lrplugin/python/matcher_cli.py` 통합(`__pycache__`, `*.pyc`, `.DS_Store`, `.egm` 제외) → `dist/TimelineGeotag-v1.0.0.zip` 생성 → `unzip -t` 무결성 검증.
+  - `Info.lua`에서 `VERSION` 추출(`1.0.0`) → `build_locales.py --check`, `verify_lua.py`, `unittest` 통과 확인 → `rsync --exclude 'python'` 및 `rm -rf "${STAGED_PLUGIN}/python" && mkdir -p "${STAGED_PLUGIN}/python"` 초기화 후 SSOT `python/matcher_cli.py`만 통합(`__pycache__`, `*.pyc`, `.DS_Store`, `.egm`, `.orchestra` 제외) → `dist/TimelineGeotag-v1.0.0.zip` 생성 → `unzip -t` 무결성 검증 및 **원본 `python/matcher_cli.py`와 ZIP 내부 `TimelineGeotag.lrplugin/python/matcher_cli.py`의 SHA-256 해시 완전 일치 검증** 강제.
 
 ---
 

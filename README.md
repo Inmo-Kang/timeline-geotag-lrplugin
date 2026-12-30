@@ -118,7 +118,7 @@ Launch the dialog in Lightroom Classic **Library** module via:
 
 #### Step 1: Dry-Run Preview (`Step 1: Preview Matches (Dry-Run)`)
 - [ ] Choose a `Timeline.json`, `location-history.json`, `Records.json`, or `.gpx` file via **`Choose File...`**.
-- [ ] Set **Camera Timezone**, **Camera Clock Drift**, **Max Interpolation Gap (min)**, **High-Precision Accuracy (m)**, and **Protect Existing GPS**.
+- [ ] Set **Camera Timezone**, optional **EXIF Timezone Override**, **Camera Clock Drift**, **Max Interpolation Gap (min)**, **High-Precision Accuracy (m)**, and **Protect Existing GPS**.
 - [ ] Click **`Step 1: Preview Matches (Dry-Run)`**.
 - [ ] Confirm the preview panel displays:
   - Detected file format (`android_timeline`, `ios_location_history`, `legacy_records`, or `gpx`).
@@ -156,14 +156,16 @@ Accepted formats: `±MM:SS` or `±HH:MM:SS` (within `±24:00:00`).
 | **Camera clock is faster** (ahead of real time) | Real time `09:58:30`, camera EXIF `10:00:00` | **`-01:30`** (`-90s`) | Subtracts `1m 30s` from camera time |
 | **No drift** | Camera synced accurately | **`00:00`** (or blank) | `0s` adjustment |
 
-### EXIF Timezone Precedence & OS DST Boundary Disclosure
+### EXIF Timezone Precedence, Override & OS DST Boundary Disclosure
 
 1. **Priority 1 — `dateTimeOriginalISO8601` (OS timezone & DST isolated):**
    - When Lightroom Classic provides `dateTimeOriginalISO8601`, the plug-in parses the exact camera wall-clock date/time directly without OS timezone interference.
-   - If the photo's EXIF includes an explicit timezone offset (e.g., `+09:00`, `-05:00`, or `Z`), **that per-photo EXIF offset takes precedence** over the dialog's **Camera Timezone** dropdown.
+   - By default, if the photo's EXIF includes an explicit timezone offset (e.g., `+09:00`, `-05:00`, or `Z`), **that per-photo EXIF offset takes precedence** over the dialog's **Camera Timezone** dropdown.
    - If `dateTimeOriginalISO8601` has no timezone suffix, the dialog's **Camera Timezone** offset (`UTC-12:00` through `UTC+14:00`, including 30- and 45-minute offsets) is applied.
-2. **Priority 2 — Numeric `dateTimeOriginal` fallback (OS DST boundary limitation):**
-   - Only for rare legacy catalog entries where `dateTimeOriginalISO8601` is unavailable, the plug-in falls back to formatting numeric `dateTimeOriginal` via `LrDate.timeToUserFormat`.
+2. **EXIF Timezone Override (`Ignore embedded EXIF timezone offsets`, default OFF):**
+   - Enable the **EXIF Timezone Override** checkbox in Section 3 to ignore embedded EXIF offsets (such as overseas photos captured with the wrong camera `OffsetTimeOriginal`, or photos where Lightroom Classic attached a spurious `"Z"` UTC offset) and force your selected **Camera Timezone** above instead.
+3. **Priority 2 — Numeric `dateTimeOriginal` fallback (OS DST boundary limitation):**
+   - Only for rare legacy catalog entries or older Lightroom Classic versions where `dateTimeOriginalISO8601` is unavailable, the plug-in falls back to formatting numeric `dateTimeOriginal` via `LrDate.timeToUserFormat(..., false)` to invert the host OS timezone offset and recover camera wall-clock time.
    - **Known Limitation:** For legacy entries that lack both an explicit EXIF timezone offset and `dateTimeOriginalISO8601`, photos captured during the 1-hour operating system Daylight Saving Time (DST) transition window (once or twice per year) may be subject to the host OS's local DST wall-clock interpretation.
 
 ---
@@ -182,11 +184,14 @@ python3 scripts/build_locales.py
 python3 scripts/build_locales.py --check
 ```
 
-### 2. Static Lua 5.1 Verification
+### 2. Static Lua 5.1 Sandbox & ZString Verification
 
 ```bash
-# Lexer balance, LOC/i18n.t key existence, LrView.share width rules,
-# LC_NUMERIC safety, LrC SDK Undo/symbol invariants, offline check (+ luac -p if available)
+# Lexer balance, Lua 5.2+ syntax/escape blocking, LrC sandbox global checks (zero os.*),
+# yield-safe LrTasks.pcall enforcement, explicit LrDate.timeToUserFormat isGMT checks,
+# string.gsub safety, Adobe ZString TranslatedStrings_*.txt state-machine checks,
+# LOC/i18n.t key parity, LrView.share width rules, LC_NUMERIC safety,
+# LrC SDK Undo/offline invariants, SSOT anti-drift check (+ luac -p if available)
 python3 scripts/verify_lua.py
 ```
 

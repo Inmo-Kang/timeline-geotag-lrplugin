@@ -69,9 +69,9 @@ cleanup() {
 trap cleanup EXIT
 
 STAGED_PLUGIN="${STAGE_DIR}/TimelineGeotag.lrplugin"
-mkdir -p "${STAGED_PLUGIN}/python"
+mkdir -p "${STAGED_PLUGIN}"
 
-# Copy plugin directory excluding unwanted build/OS/internal metadata
+# Copy plugin directory excluding unwanted build/OS/internal metadata and any local python dir
 if command -v rsync >/dev/null 2>&1; then
     rsync -a \
         --exclude '__pycache__' \
@@ -81,12 +81,16 @@ if command -v rsync >/dev/null 2>&1; then
         --exclude '.egm' \
         --exclude '.orchestra' \
         --exclude '.git' \
+        --exclude 'python' \
         "${PLUGIN_DIR}/" "${STAGED_PLUGIN}/"
 else
     cp -R "${PLUGIN_DIR}/." "${STAGED_PLUGIN}/"
 fi
 
-# Bundle matcher_cli.py inside TimelineGeotag.lrplugin/python/
+# Unconditionally replace staged python/ directory (covers both rsync and cp -R fallback)
+rm -rf "${STAGED_PLUGIN}/python" && mkdir -p "${STAGED_PLUGIN}/python"
+
+# Bundle SSOT matcher_cli.py inside TimelineGeotag.lrplugin/python/
 cp "${MATCHER_CLI}" "${STAGED_PLUGIN}/python/matcher_cli.py"
 
 # Defensive sweep to guarantee zero forbidden artifacts in staging tree
@@ -119,38 +123,56 @@ rm -f "${ZIP_PATH}"
 echo "[VERIFY] Testing ZIP integrity with unzip -t..."
 unzip -t "${ZIP_PATH}" >/dev/null
 
-python3 - "${ZIP_PATH}" <<'PY'
+python3 - "${ZIP_PATH}" "${MATCHER_CLI}" <<'PY'
+import hashlib
+from pathlib import Path
 import sys
 import zipfile
 
 zip_path = sys.argv[1]
+matcher_cli_path = Path(sys.argv[2])
 forbidden_tokens = ("__pycache__", ".pyc", ".pyo", ".DS_Store", ".egm", ".orchestra")
+bundled_member = "TimelineGeotag.lrplugin/python/matcher_cli.py"
 
 with zipfile.ZipFile(zip_path, "r") as zf:
     names = zf.namelist()
 
-if not names:
-    sys.stderr.write("[ERROR] Release archive is empty\n")
+    if not names:
+        sys.stderr.write("[ERROR] Release archive is empty\n")
+        sys.exit(1)
+
+    bad_roots = [n for n in names if not n.startswith("TimelineGeotag.lrplugin/")]
+    if bad_roots:
+        sys.stderr.write(f"[ERROR] Unexpected top-level ZIP entries: {bad_roots[:5]}\n")
+        sys.exit(1)
+
+    if bundled_member not in names:
+        sys.stderr.write(f"[ERROR] Missing {bundled_member} in ZIP\n")
+        sys.exit(1)
+
+    bad_files = [
+        n for n in names
+        if any(tok in n.split("/") or n.endswith(tok) for tok in forbidden_tokens)
+    ]
+    if bad_files:
+        sys.stderr.write(f"[ERROR] Forbidden files found in ZIP: {bad_files}\n")
+        sys.exit(1)
+
+    bundled_bytes = zf.read(bundled_member)
+
+src_sha256 = hashlib.sha256(matcher_cli_path.read_bytes()).hexdigest()
+zip_sha256 = hashlib.sha256(bundled_bytes).hexdigest()
+if src_sha256 != zip_sha256:
+    sys.stderr.write(
+        f"[ERROR] SHA-256 mismatch for {bundled_member}: "
+        f"source={src_sha256} vs zip={zip_sha256}\n"
+    )
     sys.exit(1)
 
-bad_roots = [n for n in names if not n.startswith("TimelineGeotag.lrplugin/")]
-if bad_roots:
-    sys.stderr.write(f"[ERROR] Unexpected top-level ZIP entries: {bad_roots[:5]}\n")
-    sys.exit(1)
-
-if "TimelineGeotag.lrplugin/python/matcher_cli.py" not in names:
-    sys.stderr.write("[ERROR] Missing TimelineGeotag.lrplugin/python/matcher_cli.py in ZIP\n")
-    sys.exit(1)
-
-bad_files = [
-    n for n in names
-    if any(tok in n.split("/") or n.endswith(tok) for tok in forbidden_tokens)
-]
-if bad_files:
-    sys.stderr.write(f"[ERROR] Forbidden files found in ZIP: {bad_files}\n")
-    sys.exit(1)
-
-print(f"[OK] Archive structure verified ({len(names)} entries, matcher_cli.py bundled).")
+print(
+    f"[OK] Archive structure and SHA-256 verified "
+    f"({len(names)} entries, matcher_cli.py sha256={zip_sha256[:12]}...)."
+)
 PY
 
 echo "[OK] Release package created: ${ZIP_PATH}"

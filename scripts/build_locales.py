@@ -33,6 +33,7 @@ LANGUAGE_OPTIONS: Tuple[Tuple[str, str], ...] = (
 
 KEY_PATTERN = re.compile(r"^[A-Za-z0-9_]+/[A-Za-z0-9_]+$")
 PLACEHOLDER_PATTERN = re.compile(r"\{([A-Za-z0-9_]+)\}")
+ZSTRING_PLACEHOLDER_RE = re.compile(r"\^[0-9]")
 NO_PLACEHOLDER_PREFIXES: Tuple[str, ...] = ("Plugin/", "Menu/")
 
 
@@ -96,6 +97,11 @@ def load_and_validate_locales(locales_dir: Path) -> Dict[str, Dict[str, str]]:
             if "\r" in v:
                 errors.append(f"[{locale}] CR (\\r) character forbidden in key {k!r}")
                 continue
+            if ZSTRING_PLACEHOLDER_RE.search(v):
+                errors.append(
+                    f"[{locale}] Adobe ZString placeholder (^0..^9) forbidden in key {k!r}: {v!r}"
+                )
+                continue
             try:
                 placeholders = extract_placeholders(v)
             except ValueError as exc:
@@ -156,11 +162,12 @@ def load_and_validate_locales(locales_dir: Path) -> Dict[str, Dict[str, str]]:
 
 
 def escape_lrc_string(value: str) -> str:
-    """Escape a string value for Lightroom Classic TranslatedStrings_*.txt."""
+    """Escape a string value for Lightroom Classic TranslatedStrings_*.txt (Adobe ZString)."""
     out = value.replace("\\", "\\\\")
     out = out.replace('"', '\\"')
-    out = out.replace("\n", "\\n")
-    out = out.replace("\t", "\\t")
+    out = out.replace("^", "^^")
+    out = out.replace("\n", "^n")
+    out = out.replace("\t", "^t")
     return out
 
 

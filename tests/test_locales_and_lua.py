@@ -15,6 +15,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOCALES_DIR = REPO_ROOT / "locales"
 PLUGIN_DIR = REPO_ROOT / "TimelineGeotag.lrplugin"
+PYTHON_DIR = REPO_ROOT / "python"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 BUILD_LOCALES_SCRIPT = SCRIPTS_DIR / "build_locales.py"
 VERIFY_LUA_SCRIPT = SCRIPTS_DIR / "verify_lua.py"
@@ -22,6 +23,15 @@ LOCALE_SAFE_JSON_LUA = PLUGIN_DIR / "LocaleSafeJson.lua"
 
 SUPPORTED_LOCALES = ("en", "ko", "es", "ja", "zh_cn", "zh_tw")
 PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+def _copy_temp_repo(tmp_root: Path) -> Path:
+    """Create a clean isolated repo copy with locales/, TimelineGeotag.lrplugin/, and python/matcher_cli.py."""
+    shutil.copytree(LOCALES_DIR, tmp_root / "locales")
+    shutil.copytree(PLUGIN_DIR, tmp_root / "TimelineGeotag.lrplugin")
+    (tmp_root / "python").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(PYTHON_DIR / "matcher_cli.py", tmp_root / "python" / "matcher_cli.py")
+    return tmp_root
 
 
 def _strip_lua_strings_and_comments(source: str) -> str:
@@ -105,7 +115,13 @@ class TestLocaleSSOTParity(unittest.TestCase):
 
     def test_all_six_locales_exist_and_match_keys_1_to_1(self) -> None:
         base_keys = set(self.locales["en"].keys())
-        self.assertGreater(len(base_keys), 0)
+        self.assertGreaterEqual(len(base_keys), 132)
+        for required_key in (
+            "Dialog/OverrideExifTzLabel",
+            "Dialog/OverrideExifTzCheckbox",
+            "Dialog/OverrideExifTzHelp",
+        ):
+            self.assertIn(required_key, base_keys)
 
         for loc in SUPPORTED_LOCALES:
             with self.subTest(locale=loc):
@@ -293,6 +309,234 @@ class TestVerifyLuaScript(unittest.TestCase):
             0,
             msg=f"verify_lua.py failed (exit {proc.returncode}):\n{proc.stdout}\n{proc.stderr}",
         )
+
+
+class TestZStringEscapingAndSpecialChars(unittest.TestCase):
+    """Verify Adobe ZString escaping (^^, ^n, ^t, \\\", \\\\), special chars, and ^0..^9 fail-closed rejection."""
+
+    def _run_build(self, repo_root: Path, check: bool = False) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(BUILD_LOCALES_SCRIPT), "--repo-root", str(repo_root)]
+        if check:
+            cmd.append("--check")
+        return subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def _run_verify_lua(self, repo_root: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(VERIFY_LUA_SCRIPT), "--repo-root", str(repo_root)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def test_zstring_escaping_special_chars_and_verify_lua(self) -> None:
+        special_val = (
+            '100% %1 %s "quoted" C:\\Temp a^b\n'
+            "Line2\tTab Cronología España ó í ñ 한국어 日本語 繁體"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = _copy_temp_repo(Path(tmpdir))
+
+            for loc in SUPPORTED_LOCALES:
+                json_path = tmp_root / "locales" / f"{loc}.json"
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                data["Status/Ready"] = special_val
+                json_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            build_proc = self._run_build(tmp_root, check=False)
+            self.assertEqual(build_proc.returncode, 0, msg=build_proc.stdout + build_proc.stderr)
+
+            check_proc = self._run_build(tmp_root, check=True)
+            self.assertEqual(check_proc.returncode, 0, msg=check_proc.stdout + check_proc.stderr)
+
+            # Verify generated TranslatedStrings_*.txt has exact ZString escapes
+            expected_escaped = (
+                '100% %1 %s \\"quoted\\" C:\\\\Temp a^^b^n'
+                "Line2^tTab Cronología España ó í ñ 한국어 日本語 繁體"
+            )
+            expected_line = f'"$$$/TimelineGeotag/Status/Ready={expected_escaped}"'
+            for loc in SUPPORTED_LOCALES:
+                txt_path = tmp_root / "TimelineGeotag.lrplugin" / f"TranslatedStrings_{loc}.txt"
+                lines = txt_path.read_text(encoding="utf-8").splitlines()
+                self.assertIn(expected_line, lines, f"[{loc}] missing properly escaped ZString line")
+
+            # verify_lua.py must accept the rebuilt repo with special characters
+            verify_proc = self._run_verify_lua(tmp_root)
+            self.assertEqual(
+                verify_proc.returncode,
+                0,
+                msg=f"verify_lua.py failed on special-char locales:\n{verify_proc.stdout}\n{verify_proc.stderr}",
+            )
+
+    def test_build_locales_rejects_zstring_caret_digit_placeholder(self) -> None:
+        for bad_seq in ("^1", "^0", "^9"):
+            with self.subTest(bad_seq=bad_seq):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    tmp_root = _copy_temp_repo(Path(tmpdir))
+                    en_path = tmp_root / "locales" / "en.json"
+                    data = json.loads(en_path.read_text(encoding="utf-8"))
+                    data["Status/Ready"] = f"Ready {bad_seq} items"
+                    en_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                    proc = self._run_build(tmp_root, check=False)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn("ZString", proc.stderr)
+
+
+class TestVerifyLuaNegativeDetection(unittest.TestCase):
+    """Negative violation-detection regression tests for upgraded scripts/verify_lua.py."""
+
+    def _run_verify_lua(self, repo_root: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(VERIFY_LUA_SCRIPT), "--repo-root", str(repo_root)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def _assert_lua_snippet_fails(self, snippet: str, expected_substr: str) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = _copy_temp_repo(Path(tmpdir))
+            bad_lua = tmp_root / "TimelineGeotag.lrplugin" / "TestViolation.lua"
+            bad_lua.write_text(snippet + "\n", encoding="utf-8")
+            proc = self._run_verify_lua(tmp_root)
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(
+                proc.returncode,
+                1,
+                msg=f"Expected verify_lua.py to FAIL for snippet {snippet!r}, but got exit 0:\n{combined}",
+            )
+            self.assertIn(expected_substr, combined)
+
+    def test_clean_temp_repo_passes_verify_lua(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = _copy_temp_repo(Path(tmpdir))
+            proc = self._run_verify_lua(tmp_root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+    def test_rejects_os_sandbox_globals(self) -> None:
+        cases = [
+            ('local h = os.getenv("HOME")', "os.getenv"),
+            ('local ok = os.remove("x")', "os.remove"),
+        ]
+        for snippet, expected in cases:
+            with self.subTest(snippet=snippet):
+                self._assert_lua_snippet_fails(snippet, expected)
+
+    def test_rejects_io_popen_package_and_debug_globals(self) -> None:
+        cases = [
+            ('local f = io.popen("ls")', "io.popen"),
+            ("local p = package.path", "package.*"),
+            ("local tb = debug.traceback()", "debug.*"),
+        ]
+        for snippet, expected in cases:
+            with self.subTest(snippet=snippet):
+                self._assert_lua_snippet_fails(snippet, expected)
+
+    def test_rejects_lua52_plus_syntax_and_escapes(self) -> None:
+        cases = [
+            ("goto done", "goto"),
+            ("local a = table.unpack(t)", "table.unpack"),
+            ("local x = a // b", "//"),
+            ("local x = a << 1", "<<"),
+            (r'local s = "\x41"', r"\x"),
+            (r'local s = "\u{1F600}"', r"\u"),
+            (r'local s = "a\z b"', r"\z"),
+        ]
+        for snippet, expected in cases:
+            with self.subTest(snippet=snippet):
+                self._assert_lua_snippet_fails(snippet, expected)
+
+    def test_rejects_yield_unsafe_pcall(self) -> None:
+        cases = [
+            ('pcall(function() LrTasks.execute("x") end)', "execute"),
+            ("pcall(function() catalog:batchGetRawMetadata(p, k) end)", "batchGetRawMetadata"),
+        ]
+        for snippet, expected in cases:
+            with self.subTest(snippet=snippet):
+                self._assert_lua_snippet_fails(snippet, expected)
+
+    def test_rejects_time_to_user_format_missing_or_wrong_is_gmt(self) -> None:
+        # 1) Missing 3rd boolean argument isGMT
+        self._assert_lua_snippet_fails(
+            'local s = LrDate.timeToUserFormat(rawTime, "%Y-%m-%d")',
+            "isGMT",
+        )
+
+        # 2) isGMT = true specifically inside GeotagDialog.lua
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = _copy_temp_repo(Path(tmpdir))
+            dialog_lua = tmp_root / "TimelineGeotag.lrplugin" / "GeotagDialog.lua"
+            orig = dialog_lua.read_text(encoding="utf-8")
+            dialog_lua.write_text(
+                orig + '\nlocal _bad_gmt = LrDate.timeToUserFormat(rawTime, "%Y-%m-%d", true)\n',
+                encoding="utf-8",
+            )
+            proc = self._run_verify_lua(tmp_root)
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 1, msg=combined)
+            self.assertIn("isGMT = false", combined)
+
+    def test_rejects_unsafe_dynamic_gsub_replacement(self) -> None:
+        self._assert_lua_snippet_fails(
+            'local out = string.gsub(s, "a", userVar)',
+            "string.gsub",
+        )
+
+    def test_rejects_malformed_translated_strings_en(self) -> None:
+        cases = [
+            ("raw_unescaped_quote", 'Ready "now"', "unescaped double quote"),
+            ("raw_newline", "Ready\nLine2", "malformed ZString line"),
+            ("c_style_backslash_n", r"Ready\nLine2", r"invalid backslash escape '\n'"),
+            ("bare_trailing_caret", "Ready^", "bare trailing '^'"),
+            ("bare_invalid_caret", "Ready^a", "invalid ZString caret escape"),
+            ("caret_digit_collision", "Ready ^1 items", "ZString placeholder '^1'"),
+        ]
+        for case_name, bad_val, expected in cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    tmp_root = _copy_temp_repo(Path(tmpdir))
+                    en_txt = tmp_root / "TimelineGeotag.lrplugin" / "TranslatedStrings_en.txt"
+                    lines = en_txt.read_text(encoding="utf-8").splitlines()
+                    replaced = False
+                    for i, line in enumerate(lines):
+                        if line.startswith('"$$$/TimelineGeotag/Status/Ready='):
+                            lines[i] = f'"$$$/TimelineGeotag/Status/Ready={bad_val}"'
+                            replaced = True
+                            break
+                    self.assertTrue(replaced, "Status/Ready line not found in TranslatedStrings_en.txt")
+                    en_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+                    proc = self._run_verify_lua(tmp_root)
+                    combined = proc.stdout + proc.stderr
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        msg=f"Expected verify_lua.py to fail on {case_name}:\n{combined}",
+                    )
+                    self.assertIn(expected, combined)
+
+    def test_rejects_duplicate_plugin_matcher_ssot_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = _copy_temp_repo(Path(tmpdir))
+            dup_dir = tmp_root / "TimelineGeotag.lrplugin" / "python"
+            dup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(PYTHON_DIR / "matcher_cli.py", dup_dir / "matcher_cli.py")
+
+            proc = self._run_verify_lua(tmp_root)
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 1, msg=combined)
+            self.assertIn("SSOT anti-drift violation", combined)
 
 
 if __name__ == "__main__":

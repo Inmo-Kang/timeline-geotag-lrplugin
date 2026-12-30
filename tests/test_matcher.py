@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import locale
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+import tracemalloc
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -996,6 +1000,792 @@ class TestCliEndToEndSubprocess(unittest.TestCase):
     def test_cli_exit_2_on_missing_arguments(self) -> None:
         proc = self._run_cli([])
         self.assertEqual(proc.returncode, 2)
+
+
+class TestAdversarialEdgeCases(unittest.TestCase):
+    """Adversarial regression tests for edge cases, CELL hijacking, override_exif_tz, iOS variants, and special chars."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.android_idx = mc.detect_and_parse(str(FIXTURES_DIR / "android_timeline.json"))
+
+    def _run_cli(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", str(MATCHER_SCRIPT), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def test_no_capture_time_and_same_second_burst_photos(self) -> None:
+        # 5 burst photos sharing the exact same second + 1 photo with capture_time_cocoa=None
+        burst_cocoa = _utc_iso_to_cocoa("2026-05-01T00:57:00Z", tz_offset_sec=32400)
+        photos = [
+            {
+                "id": f"burst_{i}",
+                "filename": f"BURST_{i:03d}.CR3",
+                "capture_time_cocoa": burst_cocoa,
+                "exif_tz_offset_sec": None,
+                "has_gps": False,
+            }
+            for i in range(5)
+        ]
+        photos.append(
+            {
+                "id": "missing_ts",
+                "filename": "NO_TIME.CR3",
+                "capture_time_cocoa": None,
+                "exif_tz_offset_sec": None,
+                "has_gps": False,
+            }
+        )
+
+        req = {
+            "schema_version": 1,
+            "timeline_path": str(FIXTURES_DIR / "android_timeline.json"),
+            "config": {
+                "tz_offset": "+09:00",
+                "clock_drift": "+00:00",
+                "max_gap_minutes": 120,
+                "max_accuracy_meters": 65,
+                "skip_existing_gps": True,
+                "dry_run": True,
+            },
+            "photos": photos,
+        }
+        resp = mc.process_request(req)
+        self.assertEqual(resp["status"], "ok")
+        self.assertEqual(resp["summary"]["matched_total"], 5)
+        self.assertEqual(resp["summary"]["tier1_high_precision"], 5)
+        self.assertEqual(resp["summary"]["unmatched"], 1)
+
+        burst_results = resp["results"][:5]
+        first = burst_results[0]
+        self.assertEqual(first["tier"], "TIER1_HIGH_PRECISION")
+        self.assertAlmostEqual(first["lat"], 37.4905, places=6)
+        self.assertAlmostEqual(first["lon"], 127.0110, places=6)
+        self.assertAlmostEqual(first["alt"], 40.0, places=6)
+        self.assertEqual(first["utc_iso"], "2026-05-01T00:57:00Z")
+
+        # All 5 burst photos must match identically and deterministically
+        for res in burst_results[1:]:
+            self.assertEqual(res["tier"], first["tier"])
+            self.assertEqual(res["lat"], first["lat"])
+            self.assertEqual(res["lon"], first["lon"])
+            self.assertEqual(res["alt"], first["alt"])
+            self.assertEqual(res["utc_iso"], first["utc_iso"])
+            self.assertEqual(res["gap_sec"], first["gap_sec"])
+
+        no_time = resp["results"][5]
+        self.assertEqual(no_time["id"], "missing_ts")
+        self.assertEqual(no_time["tier"], "UNMATCHED")
+        self.assertEqual(no_time["reason"], "NO_CAPTURE_TIME")
+        self.assertIsNone(no_time["utc_iso"])
+        self.assertIsNone(no_time["lat"])
+        self.assertIsNone(no_time["lon"])
+
+    def test_duplicate_timestamps_negative_altitude_dateline_and_nan_inf(self) -> None:
+        # 1) Duplicate timestamps (t1 == t2), Dead Sea (-420.5m) & underground (-15.0m) negative altitudes,
+        #    dateline 179.9 -> -179.9, and NaN/Inf rejection
+        payload = {
+            "rawSignals": [
+                # Duplicate timestamp at 01:00:00Z (Dead Sea -420.5m wins via better accuracy)
+                {
+                    "position": {
+                        "LatLng": "31.5590°, 35.4732°",
+                        "accuracyMeters": 30,
+                        "altitudeMeters": -400.0,
+                        "timestamp": "2026-05-01T01:00:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "31.5590°, 35.4732°",
+                        "accuracyMeters": 8,
+                        "altitudeMeters": -420.5,
+                        "timestamp": "2026-05-01T01:00:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "31.5610°, 35.4752°",
+                        "accuracyMeters": 10,
+                        "altitudeMeters": -410.5,
+                        "timestamp": "2026-05-01T01:02:00Z",
+                    }
+                },
+                # Underground tunnel: -15.0m -> -5.0m
+                {
+                    "position": {
+                        "LatLng": "37.5000°, 127.0000°",
+                        "accuracyMeters": 10,
+                        "altitudeMeters": -15.0,
+                        "timestamp": "2026-05-01T02:00:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "37.5020°, 127.0020°",
+                        "accuracyMeters": 10,
+                        "altitudeMeters": -5.0,
+                        "timestamp": "2026-05-01T02:02:00Z",
+                    }
+                },
+                # Dateline shortest-arc: 179.9 -> -179.9
+                {
+                    "position": {
+                        "LatLng": "16.0000°, 179.9000°",
+                        "accuracyMeters": 10,
+                        "altitudeMeters": 10.0,
+                        "timestamp": "2026-05-01T03:00:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "16.0000°, -179.9000°",
+                        "accuracyMeters": 10,
+                        "altitudeMeters": 20.0,
+                        "timestamp": "2026-05-01T03:02:00Z",
+                    }
+                },
+                # NaN / Inf coordinate & altitude entries
+                {
+                    "position": {
+                        "LatLng": "NaN, 127.0",
+                        "accuracyMeters": 10,
+                        "timestamp": "2026-05-01T04:00:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "37.5, Inf",
+                        "accuracyMeters": 10,
+                        "timestamp": "2026-05-01T04:01:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "37.5000°, 127.0000°",
+                        "accuracyMeters": 10,
+                        "altitudeMeters": "NaN",
+                        "timestamp": "2026-05-01T04:02:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "37.5000°, 127.0000°",
+                        "accuracyMeters": 10,
+                        "altitudeMeters": "-Infinity",
+                        "timestampMs": "NaN",
+                    }
+                },
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tl_path = Path(tmpdir) / "adversarial_edge.json"
+            tl_path.write_text(json.dumps(payload), encoding="utf-8")
+            idx = mc.detect_and_parse(str(tl_path))
+
+            # 3 malformed NaN/Inf coord or timestamp records skipped; NaN altitude record kept with alt=None
+            self.assertEqual(idx.stats.skipped_segments, 3)
+            self.assertEqual(idx.stats.high_precision_points, 7)
+
+            # Direct dt == 0 guard must never raise ZeroDivisionError
+            lat0, lon0, alt0, dt0 = mc._interpolate_pair(
+                idx.hp_ts, idx.hp_lat, idx.hp_lon, idx.hp_alt, 0, 0, idx.hp_ts[0]
+            )
+            self.assertEqual(dt0, 0.0)
+            self.assertAlmostEqual(lat0, 31.5590, places=6)
+            self.assertAlmostEqual(lon0, 35.4732, places=6)
+            self.assertAlmostEqual(alt0, -420.5, places=6)
+
+            # Exact negative Dead Sea altitude (-420.5m)
+            res_ds_exact = mc.match_photo(
+                idx, {"id": "ds_exact", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T01:00:00Z")}, 0, 0
+            )
+            self.assertEqual(res_ds_exact.tier, "TIER1_HIGH_PRECISION")
+            self.assertAlmostEqual(res_ds_exact.alt, -420.5, places=6)
+
+            # Linearly interpolated negative Dead Sea altitude (-420.5 -> -410.5 => -415.5)
+            res_ds_mid = mc.match_photo(
+                idx, {"id": "ds_mid", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T01:01:00Z")}, 0, 0
+            )
+            self.assertEqual(res_ds_mid.tier, "TIER1_HIGH_PRECISION")
+            self.assertAlmostEqual(res_ds_mid.alt, -415.5, places=6)
+
+            # Underground exact (-15.0m) & interpolated (-15.0 -> -5.0 => -10.0)
+            res_ug_exact = mc.match_photo(
+                idx, {"id": "ug_exact", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T02:00:00Z")}, 0, 0
+            )
+            self.assertAlmostEqual(res_ug_exact.alt, -15.0, places=6)
+
+            res_ug_mid = mc.match_photo(
+                idx, {"id": "ug_mid", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T02:01:00Z")}, 0, 0
+            )
+            self.assertAlmostEqual(res_ug_mid.alt, -10.0, places=6)
+
+            # Dateline 179.9 -> -179.9 shortest arc (direct + end-to-end)
+            self.assertAlmostEqual(mc.interpolate_lon(179.9, -179.9, 0.25), 179.95, places=6)
+            self.assertAlmostEqual(abs(mc.interpolate_lon(179.9, -179.9, 0.5)), 180.0, places=6)
+            self.assertAlmostEqual(mc.interpolate_lon(179.9, -179.9, 0.75), -179.95, places=6)
+            self.assertAlmostEqual(mc.interpolate_lon(-179.9, 179.9, 0.25), -179.95, places=6)
+
+            res_dl_25 = mc.match_photo(
+                idx, {"id": "dl_25", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T03:00:30Z")}, 0, 0
+            )
+            self.assertAlmostEqual(res_dl_25.lon, 179.95, places=6)
+            res_dl_75 = mc.match_photo(
+                idx, {"id": "dl_75", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T03:01:30Z")}, 0, 0
+            )
+            self.assertAlmostEqual(res_dl_75.lon, -179.95, places=6)
+
+            # NaN altitude record matched with alt=None (never float('nan'))
+            res_nan_alt = mc.match_photo(
+                idx, {"id": "nan_alt", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T04:02:00Z")}, 0, 0
+            )
+            self.assertEqual(res_nan_alt.tier, "TIER1_HIGH_PRECISION")
+            self.assertIsNone(res_nan_alt.alt)
+
+            # Photo with NaN/Inf capture_time_cocoa rejected cleanly as NO_CAPTURE_TIME
+            for bad_ts in (float("nan"), float("inf"), float("-inf"), "NaN", "Inf"):
+                res_bad = mc.match_photo(idx, {"id": "bad_ts", "capture_time_cocoa": bad_ts}, 0, 0)
+                self.assertEqual(res_bad.tier, "UNMATCHED")
+                self.assertEqual(res_bad.reason, "NO_CAPTURE_TIME")
+
+            # Valid strict JSON serialization (allow_nan=False)
+            resp = mc.process_request(
+                {
+                    "schema_version": 1,
+                    "timeline_path": str(tl_path),
+                    "config": {"tz_offset": "+00:00", "clock_drift": "+00:00"},
+                    "photos": [
+                        {"id": "p1", "filename": "A.CR3", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T04:02:00Z")},
+                        {"id": "p2", "filename": "B.CR3", "capture_time_cocoa": float("nan")},
+                    ],
+                }
+            )
+            out_path = Path(tmpdir) / "strict_out.json"
+            mc.write_json_atomic(str(out_path), resp)
+
+            def _reject_constant(val: str) -> None:
+                raise AssertionError(f"Non-standard JSON constant emitted: {val}")
+
+            parsed = json.loads(out_path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+            self.assertEqual(parsed["status"], "ok")
+            self.assertIsNone(parsed["results"][0]["alt"])
+            self.assertEqual(parsed["results"][1]["reason"], "NO_CAPTURE_TIME")
+
+            # Directly verify write_json_atomic rejects NaN/Inf (allow_nan=False)
+            with self.assertRaises(ValueError):
+                mc.write_json_atomic(str(Path(tmpdir) / "nan_fail.json"), {"bad": float("nan")})
+            with self.assertRaises(ValueError):
+                mc.write_json_atomic(str(Path(tmpdir) / "inf_fail.json"), {"bad": float("inf")})
+
+    def test_android_non_location_raw_signals_and_cell_hijacking_defense(self) -> None:
+        # 1) Android rawSignals: wifiScan/activityRecord ignored_non_location (not skipped_segments);
+        #    CELL/CELL_TOWER/CELLULAR with accuracyMeters=5 never enter Tier 1 and never hijack Tier 2 Visit;
+        #    GPS (15m) beats CELL (5m) on equal timestamp in Tier 3 regardless of order.
+        android_payload = {
+            "semanticSegments": [
+                {
+                    "startTime": "2026-05-01T01:00:00Z",
+                    "endTime": "2026-05-01T02:00:00Z",
+                    "visit": {
+                        "topCandidate": {
+                            "probability": 0.95,
+                            "placeLocation": {"latLng": "37.4923°, 127.0142°"},
+                        }
+                    },
+                }
+            ],
+            "rawSignals": [
+                # Non-location rawSignals (no position)
+                {"wifiScan": {"deliveryTime": "2026-05-01T01:10:00Z", "devicesRecords": []}},
+                {"activityRecord": {"probableActivities": [{"type": "STILL", "confidence": 0.9}]}},
+                # Low-quality CELL / CELL_TOWER / CELLULAR signals inside visit with bogus accuracyMeters=5
+                {
+                    "position": {
+                        "LatLng": "37.9999°, 127.9999°",
+                        "accuracyMeters": 5,
+                        "source": "CELL",
+                        "timestamp": "2026-05-01T01:20:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "37.8888°, 127.8888°",
+                        "accuracyMeters": 5,
+                        "source": "CELL_TOWER",
+                        "timestamp": "2026-05-01T01:30:00Z",
+                    }
+                },
+                {
+                    "source": "CELLULAR",
+                    "position": {
+                        "LatLng": "37.7777°, 127.7777°",
+                        "accuracyMeters": 5,
+                        "timestamp": "2026-05-01T01:40:00Z",
+                    },
+                },
+                # Equal timestamp outside visit (CELL before GPS): GPS (15m) must beat CELL (5m)
+                {
+                    "position": {
+                        "LatLng": "37.1111°, 127.1111°",
+                        "accuracyMeters": 5,
+                        "source": "CELL",
+                        "timestamp": "2026-05-01T03:00:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "37.5555°, 127.5555°",
+                        "accuracyMeters": 15,
+                        "source": "GPS",
+                        "timestamp": "2026-05-01T03:00:00Z",
+                    }
+                },
+                # Equal timestamp outside visit (GPS before CELL): GPS (15m) still beats CELL (5m)
+                {
+                    "position": {
+                        "LatLng": "37.6666°, 127.6666°",
+                        "accuracyMeters": 15,
+                        "source": "GPS",
+                        "timestamp": "2026-05-01T03:05:00Z",
+                    }
+                },
+                {
+                    "position": {
+                        "LatLng": "37.2222°, 127.2222°",
+                        "accuracyMeters": 5,
+                        "source": "CELL",
+                        "timestamp": "2026-05-01T03:05:00Z",
+                    }
+                },
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            and_path = Path(tmpdir) / "cell_defense.json"
+            and_path.write_text(json.dumps(android_payload), encoding="utf-8")
+
+            # Use max_accuracy_meters=10 so GPS(15m) stays in Tier 3 alongside CELL(5m)
+            idx_t3 = mc.detect_and_parse(str(and_path), max_accuracy_meters=10.0)
+            self.assertEqual(idx_t3.stats.ignored_non_location, 2)
+            self.assertEqual(idx_t3.stats.skipped_segments, 0)
+            self.assertEqual(idx_t3.stats.high_precision_points, 0)
+            self.assertEqual(idx_t3.stats.visits, 1)
+
+            # Even with default max_accuracy_meters=65, CELL(5m) must NOT enter Tier 1
+            idx_def = mc.detect_and_parse(str(and_path), max_accuracy_meters=65.0)
+            # Only the 2 GPS(15m) points qualify for Tier 1; all 3 CELL/CELL_TOWER/CELLULAR points excluded
+            self.assertEqual(idx_def.stats.high_precision_points, 2)
+
+            # Inside visit at exact CELL/CELL_TOWER/CELLULAR timestamps -> TIER2_VISIT MUST win!
+            for ts_iso in ("2026-05-01T01:20:00Z", "2026-05-01T01:30:00Z", "2026-05-01T01:40:00Z"):
+                with self.subTest(visit_ts=ts_iso):
+                    res = mc.match_photo(
+                        idx_def,
+                        {"id": "v_check", "capture_time_cocoa": _utc_iso_to_cocoa(ts_iso)},
+                        tz_offset_sec=0,
+                        clock_drift_sec=0,
+                    )
+                    self.assertEqual(res.tier, "TIER2_VISIT")
+                    self.assertAlmostEqual(res.lat, 37.4923, places=6)
+                    self.assertAlmostEqual(res.lon, 127.0142, places=6)
+
+            # Outside visit in Tier 3 (idx_t3): GPS(15m) beats CELL(5m) on equal timestamp (both orderings)
+            res_eq1 = mc.match_photo(
+                idx_t3, {"id": "eq1", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T03:00:00Z")}, 0, 0
+            )
+            self.assertEqual(res_eq1.tier, "TIER3_PATH_INTERP")
+            self.assertAlmostEqual(res_eq1.lat, 37.5555, places=6)
+            self.assertAlmostEqual(res_eq1.lon, 127.5555, places=6)
+
+            res_eq2 = mc.match_photo(
+                idx_t3, {"id": "eq2", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T03:05:00Z")}, 0, 0
+            )
+            self.assertEqual(res_eq2.tier, "TIER3_PATH_INTERP")
+            self.assertAlmostEqual(res_eq2.lat, 37.6666, places=6)
+            self.assertAlmostEqual(res_eq2.lon, 127.6666, places=6)
+
+            # 2) Legacy Records.json locations[] with source="CELL" excluded from Tier 1 and demoted in Tier 3
+            legacy_payload = {
+                "locations": [
+                    {
+                        "latitudeE7": 379000000,
+                        "longitudeE7": 1279000000,
+                        "accuracy": 5,
+                        "source": "CELL",
+                        "timestamp": "2026-05-01T04:00:00Z",
+                    },
+                    {
+                        "latitudeE7": 375100000,
+                        "longitudeE7": 1270200000,
+                        "accuracy": 15,
+                        "source": "GPS",
+                        "timestamp": "2026-05-01T04:00:00Z",
+                    },
+                    {
+                        "latitudeE7": 378000000,
+                        "longitudeE7": 1278000000,
+                        "accuracy": 5,
+                        "source": "CELLULAR",
+                        "timestamp": "2026-05-01T04:05:00Z",
+                    },
+                ]
+            }
+            leg_path = Path(tmpdir) / "legacy_cell.json"
+            leg_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+            leg_idx_def = mc.detect_and_parse(str(leg_path), max_accuracy_meters=65.0)
+            self.assertEqual(leg_idx_def.format_detected, "legacy_records")
+            # Only the 1 GPS entry enters Tier 1; CELL & CELLULAR with accuracy=5 are excluded
+            self.assertEqual(leg_idx_def.stats.high_precision_points, 1)
+
+            leg_idx_t3 = mc.detect_and_parse(str(leg_path), max_accuracy_meters=10.0)
+            self.assertEqual(leg_idx_t3.stats.high_precision_points, 0)
+            res_leg_eq = mc.match_photo(
+                leg_idx_t3, {"id": "leg_eq", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T04:00:00Z")}, 0, 0
+            )
+            self.assertEqual(res_leg_eq.tier, "TIER3_PATH_INTERP")
+            self.assertAlmostEqual(res_leg_eq.lat, 37.5100, places=6)
+            self.assertAlmostEqual(res_leg_eq.lon, 127.0200, places=6)
+
+    def test_overseas_override_exif_tz_and_lrc_z_rescue(self) -> None:
+        paris_timeline = {
+            "semanticSegments": [
+                {
+                    "startTime": "2026-05-01T11:30:00Z",
+                    "endTime": "2026-05-01T12:30:00Z",
+                    "visit": {
+                        "topCandidate": {
+                            "probability": 0.98,
+                            "placeLocation": {"latLng": "48.8584°, 2.2945°"},
+                        }
+                    },
+                }
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tl_path = Path(tmpdir) / "paris.json"
+            tl_path.write_text(json.dumps(paris_timeline), encoding="utf-8")
+            idx = mc.detect_and_parse(str(tl_path))
+
+            # Camera wall-clock is 2026-05-01 14:00:00 (Paris CEST +02:00 => actual UTC 12:00:00Z)
+            wall_14_cocoa = _utc_iso_to_cocoa("2026-05-01T14:00:00Z", tz_offset_sec=0)
+
+            # Case 1: Wrong embedded OffsetTimeOriginal (+09:00 = 32400s)
+            photo_wrong_kst = {
+                "id": "wrong_kst",
+                "filename": "PARIS_KST.CR3",
+                "capture_time_cocoa": wall_14_cocoa,
+                "exif_tz_offset_sec": 32400,
+                "has_gps": False,
+            }
+            res_default = mc.match_photo(idx, photo_wrong_kst, tz_offset_sec=7200, clock_drift_sec=0, override_exif_tz=False)
+            self.assertEqual(res_default.utc_iso, "2026-05-01T05:00:00Z")
+            self.assertEqual(res_default.tier, "UNMATCHED")
+
+            res_override = mc.match_photo(idx, photo_wrong_kst, tz_offset_sec=7200, clock_drift_sec=0, override_exif_tz=True)
+            self.assertEqual(res_override.utc_iso, "2026-05-01T12:00:00Z")
+            self.assertEqual(res_override.tier, "TIER2_VISIT")
+            self.assertAlmostEqual(res_override.lat, 48.8584, places=6)
+            self.assertAlmostEqual(res_override.lon, 2.2945, places=6)
+
+            # Case 2: LrC spurious "Z" (exif_tz_offset_sec = 0)
+            photo_lrc_z = {
+                "id": "lrc_z",
+                "filename": "PARIS_Z.CR3",
+                "capture_time_cocoa": wall_14_cocoa,
+                "exif_tz_offset_sec": 0,
+                "has_gps": False,
+            }
+            res_z_default = mc.match_photo(idx, photo_lrc_z, tz_offset_sec=7200, clock_drift_sec=0, override_exif_tz=False)
+            self.assertEqual(res_z_default.utc_iso, "2026-05-01T14:00:00Z")
+            self.assertEqual(res_z_default.tier, "UNMATCHED")
+
+            res_z_override = mc.match_photo(idx, photo_lrc_z, tz_offset_sec=7200, clock_drift_sec=0, override_exif_tz=True)
+            self.assertEqual(res_z_override.utc_iso, "2026-05-01T12:00:00Z")
+            self.assertEqual(res_z_override.tier, "TIER2_VISIT")
+            self.assertAlmostEqual(res_z_override.lat, 48.8584, places=6)
+            self.assertAlmostEqual(res_z_override.lon, 2.2945, places=6)
+
+            # Case 3: End-to-end process_request with override_exif_tz=True
+            resp_ok = mc.process_request(
+                {
+                    "schema_version": 1,
+                    "timeline_path": str(tl_path),
+                    "config": {
+                        "tz_offset": "+02:00",
+                        "clock_drift": "+00:00",
+                        "override_exif_tz": True,
+                    },
+                    "photos": [photo_wrong_kst, photo_lrc_z],
+                }
+            )
+            self.assertEqual(resp_ok["summary"]["tier2_visit"], 2)
+
+            # Case 4: Non-boolean config.override_exif_tz rejected with MatcherError / IPC INVALID_INPUT
+            for bad_flag in ("true", "false", 1, 0, None):
+                with self.subTest(bad_override_exif_tz=bad_flag):
+                    with self.assertRaises(mc.MatcherError) as ctx:
+                        mc.process_request(
+                            {
+                                "schema_version": 1,
+                                "timeline_path": str(tl_path),
+                                "config": {"tz_offset": "+02:00", "override_exif_tz": bad_flag},
+                                "photos": [],
+                            }
+                        )
+                    self.assertEqual(ctx.exception.error_code, "INVALID_INPUT")
+
+            # CLI subprocess verification for non-boolean override_exif_tz ("true")
+            in_bad = Path(tmpdir) / "in_bad_override.json"
+            out_bad = Path(tmpdir) / "out_bad_override.json"
+            in_bad.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "timeline_path": str(tl_path),
+                        "config": {"tz_offset": "+02:00", "override_exif_tz": "true"},
+                        "photos": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = self._run_cli(["--input", str(in_bad), "--output", str(out_bad)])
+            self.assertEqual(proc.returncode, 1)
+            err = json.loads(out_bad.read_text(encoding="utf-8"))
+            self.assertEqual(err["status"], "error")
+            self.assertEqual(err["error_code"], "INVALID_INPUT")
+
+    def test_ios_dual_root_negative_decimal_offsets_place_location_and_corrupted_segments(self) -> None:
+        segments = [
+            # Visit with placeLocation directly on visit (NO topCandidate)
+            {
+                "startTime": "2026-05-02T01:00:00Z",
+                "endTime": "2026-05-02T02:00:00Z",
+                "visit": {
+                    "probability": "0.88",
+                    "placeLocation": "geo:35.6762,139.6503",
+                },
+            },
+            # timelinePath with negative & decimal string durationMinutesOffsetFromStartTime
+            # startTime=03:00:00Z -> "-2.5" = 02:57:30Z, "12.75" = 03:12:45Z
+            {
+                "startTime": "2026-05-02T03:00:00Z",
+                "endTime": "2026-05-02T03:20:00Z",
+                "timelinePath": [
+                    {"point": "geo:35.6800,139.6600", "durationMinutesOffsetFromStartTime": "-2.5"},
+                    {"point": "geo:35.7000,139.6800", "durationMinutesOffsetFromStartTime": "12.75"},
+                ],
+            },
+            # Corrupted segments: non-dict, reversed times, missing coords, malformed timelinePath
+            "corrupted_non_dict_segment",
+            {
+                "startTime": "2026-05-02T05:00:00Z",
+                "endTime": "2026-05-02T04:00:00Z",
+                "visit": {"placeLocation": "geo:35.0,139.0"},
+            },
+            {
+                "startTime": "2026-05-02T06:00:00Z",
+                "endTime": "2026-05-02T06:30:00Z",
+                "visit": {"placeLocation": "invalid_coords"},
+            },
+            {
+                "startTime": "2026-05-02T07:00:00Z",
+                "endTime": "2026-05-02T07:30:00Z",
+                "timelinePath": "not_a_list",
+            },
+        ]
+
+        variants = [
+            ("root_list", segments),
+            ("dict_segments", {"segments": segments}),
+            ("dict_timelineObjects", {"timelineObjects": segments}),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, payload in variants:
+                with self.subTest(ios_variant=name):
+                    p = Path(tmpdir) / f"ios_{name}.json"
+                    p.write_text(json.dumps(payload), encoding="utf-8")
+                    idx = mc.detect_and_parse(str(p))
+
+                    self.assertEqual(idx.format_detected, "ios_location_history")
+                    self.assertEqual(idx.stats.visits, 1)
+                    self.assertEqual(idx.stats.path_points, 2)
+                    self.assertEqual(idx.stats.skipped_segments, 4)
+
+                    # Match visit without topCandidate
+                    res_v = mc.match_photo(
+                        idx, {"id": "v", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-02T01:30:00Z")}, 0, 0
+                    )
+                    self.assertEqual(res_v.tier, "TIER2_VISIT")
+                    self.assertAlmostEqual(res_v.lat, 35.6762, places=6)
+                    self.assertAlmostEqual(res_v.lon, 139.6503, places=6)
+
+                    # Match exact negative decimal offset "-2.5" -> 02:57:30Z
+                    res_neg = mc.match_photo(
+                        idx, {"id": "neg", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-02T02:57:30Z")}, 0, 0
+                    )
+                    self.assertEqual(res_neg.tier, "TIER3_PATH_INTERP")
+                    self.assertAlmostEqual(res_neg.lat, 35.6800, places=6)
+                    self.assertAlmostEqual(res_neg.lon, 139.6600, places=6)
+
+                    # Match exact decimal offset "12.75" -> 03:12:45Z
+                    res_dec = mc.match_photo(
+                        idx, {"id": "dec", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-02T03:12:45Z")}, 0, 0
+                    )
+                    self.assertEqual(res_dec.tier, "TIER3_PATH_INTERP")
+                    self.assertAlmostEqual(res_dec.lat, 35.7000, places=6)
+                    self.assertAlmostEqual(res_dec.lon, 139.6800, places=6)
+
+                    # Midpoint between 02:57:30Z and 03:12:45Z (span = 915s -> midpoint = +457.5s = 03:05:07.5Z)
+                    res_mid = mc.match_photo(
+                        idx, {"id": "mid", "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-02T03:05:07.5Z")}, 0, 0
+                    )
+                    self.assertEqual(res_mid.tier, "TIER3_PATH_INTERP")
+                    self.assertAlmostEqual(res_mid.lat, 35.6900, places=6)
+                    self.assertAlmostEqual(res_mid.lon, 139.6700, places=6)
+
+    def test_special_chars_paths_filenames_and_json_ipc_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Directory and filenames with %1, %s, 100%, quotes '/", Spanish accents, and CJK Unicode
+            special_dir = Path(tmpdir) / 'Dir_100%_%1_%s_ó_í_ñ_\'quote\'_"dbl"_서울_東京_台北'
+            special_dir.mkdir(parents=True, exist_ok=True)
+
+            tl_path = special_dir / "Cronología_España_100%_ñ.json"
+            tl_path.write_text(
+                (FIXTURES_DIR / "android_timeline.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            in_path = special_dir / 'in_%1_%s_100%_\'ñ\'_강인모.json'
+            out_path = special_dir / 'out_%1_%s_100%_\'ñ\'_강인모.json'
+
+            photo_names = [
+                "강인모_서울_東京_台北.CR3",
+                "Cronología_España_100%_%1_%s_ó_í_ñ.DNG",
+                'Photo_\'single\'_"double"_100%.JPG',
+            ]
+            req = {
+                "schema_version": 1,
+                "timeline_path": str(tl_path),
+                "config": {
+                    "tz_offset": "+09:00",
+                    "clock_drift": "+00:00",
+                    "max_gap_minutes": 120,
+                    "max_accuracy_meters": 65,
+                    "skip_existing_gps": True,
+                    "dry_run": True,
+                },
+                "photos": [
+                    {
+                        "id": f"sp_{i}",
+                        "filename": fname,
+                        "capture_time_cocoa": _utc_iso_to_cocoa("2026-05-01T00:57:00Z", 32400),
+                        "exif_tz_offset_sec": None,
+                        "has_gps": False,
+                    }
+                    for i, fname in enumerate(photo_names)
+                ],
+            }
+            in_path.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
+
+            proc = self._run_cli(["--input", str(in_path), "--output", str(out_path)])
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertTrue(out_path.is_file())
+
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "ok")
+            self.assertEqual(data["summary"]["matched_total"], 3)
+            self.assertEqual([s["filename"] for s in data["samples"]], photo_names)
+            for r in data["results"]:
+                self.assertEqual(r["tier"], "TIER1_HIGH_PRECISION")
+                self.assertAlmostEqual(r["lat"], 37.4905, places=6)
+                self.assertAlmostEqual(r["lon"], 127.0110, places=6)
+
+            leftover_tmps = [p for p in special_dir.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftover_tmps, [])
+
+
+class TestPerformanceAndMemoryBenchmark(unittest.TestCase):
+    """100k-point timeline + 3k-photo matching wall-time (<5.0s) and peak memory (<80 MB) benchmark."""
+
+    def test_benchmark_100k_points_3k_photos(self) -> None:
+        base_ts = 1746057600.0  # 2025-05-01T00:00:00Z
+        num_points = 100_000
+        num_photos = 3_000
+
+        photos = [
+            {
+                "id": str(i),
+                "capture_time_cocoa": (base_ts + i * 333.0 + 5.0) - mc.UNIX_EPOCH_OFFSET,
+                "exif_tz_offset_sec": None,
+                "has_gps": False,
+            }
+            for i in range(num_photos)
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tl_path = Path(tmpdir) / "benchmark_100k.json"
+            # Stream-write 100,000 points (50k Tier 1 HP + 50k Tier 3 path) to disk
+            with open(tl_path, "w", encoding="utf-8") as f:
+                f.write('{"locations":[\n')
+                for i in range(num_points):
+                    acc = 12 if i < 50_000 else 150
+                    comma = "," if i < num_points - 1 else ""
+                    lat_e7 = 375000000 + (i % 1000) * 1000
+                    lon_e7 = 1270000000 + (i % 1000) * 1000
+                    alt = 35 + (i % 20)
+                    ts_ms = int((base_ts + i * 10.0) * 1000)
+                    f.write(
+                        f'{{"latitudeE7":{lat_e7},"longitudeE7":{lon_e7},'
+                        f'"accuracy":{acc},"altitude":{alt},"timestampMs":"{ts_ms}"}}{comma}\n'
+                    )
+                f.write("]}\n")
+
+            gc.collect()
+            tracemalloc.start()
+            try:
+                t0 = time.perf_counter()
+                idx = mc.detect_and_parse(str(tl_path))
+                results = [mc.match_photo(idx, p, 0, 0) for p in photos]
+                elapsed_sec = time.perf_counter() - t0
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            peak_mb = peak_bytes / (1024 * 1024)
+            t1_count = sum(1 for r in results if r.tier == "TIER1_HIGH_PRECISION")
+            t3_count = sum(1 for r in results if r.tier == "TIER3_PATH_INTERP")
+
+            self.assertEqual(idx.stats.high_precision_points, 50_000)
+            self.assertEqual(idx.stats.path_points, num_points)
+            self.assertEqual(len(results), num_photos)
+            self.assertGreater(t1_count, 0)
+            self.assertGreater(t3_count, 0)
+            self.assertEqual(t1_count + t3_count, num_photos)
+
+            self.assertLess(
+                elapsed_sec,
+                5.0,
+                msg=f"100k-point + 3k-photo benchmark exceeded 5.0s: {elapsed_sec:.3f}s",
+            )
+            self.assertLess(
+                peak_mb,
+                80.0,
+                msg=f"100k-point + 3k-photo benchmark exceeded 80.0 MB: {peak_mb:.2f} MB",
+            )
+            print(
+                f"\n[BENCHMARK] 100k points + 3k photos: {elapsed_sec:.3f}s, "
+                f"peak={peak_mb:.2f} MB (T1={t1_count}, T3={t3_count})"
+            )
 
 
 if __name__ == "__main__":

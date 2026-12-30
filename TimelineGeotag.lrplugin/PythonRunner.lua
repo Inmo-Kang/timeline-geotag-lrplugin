@@ -7,7 +7,7 @@ Security & Offline Guarantees:
 - Zero external network calls (no HTTP/network modules are imported or invoked).
 - User timeline file paths are passed strictly inside UTF-8 in.json, never as CLI args.
 - All temporary files (probe/in/out/err) are guaranteed to be removed via
-  LrFunctionContext cleanup handlers wrapped in pcall.
+  LrFunctionContext cleanup handlers wrapped in safeCall.
 ]]
 
 local LrFileUtils = import "LrFileUtils"
@@ -23,6 +23,14 @@ local M = {}
 local PROBE_TOKEN = "TIMELINE_GEOTAG_PY_OK"
 local PROBE_CODE = "import sys; print('TIMELINE_GEOTAG_PY_OK' if sys.version_info >= (3, 9) else 'OLD'); print(sys.version.split()[0])"
 local STDERR_MAX_LEN = 1000
+
+local WINDOWS_FALLBACK_TEMP_DIRS = {
+    "C:\\Users\\Public\\Documents",
+    "C:\\Windows\\Temp",
+    "C:\\Users\\Public",
+    "C:\\ProgramData",
+    "C:\\Temp",
+}
 
 -- Module-level cache for discovered Python candidate
 local cachedPython = nil
@@ -47,12 +55,18 @@ local function trimString(s)
     return trimmed or ""
 end
 
+local function safeCall(fn, ...)
+    if LrTasks and type(LrTasks.canYield) == "function" and LrTasks.canYield() then
+        return LrTasks.pcall(fn, ...)
+    end
+    return pcall(fn, ...)
+end
+
 local function safeDeleteFile(path)
     if not path or path == "" then
         return
     end
-    pcall(LrFileUtils.delete, path)
-    pcall(os.remove, path)
+    safeCall(LrFileUtils.delete, path)
 end
 
 local function writeTextFile(path, content)
@@ -72,35 +86,43 @@ local function readTextFile(path)
     if not path or path == "" then
         return nil
     end
-    local fh = io.open(path, "rb")
-    if fh then
-        local content = fh:read("*a")
-        fh:close()
-        return content
-    end
-    local ok, content = pcall(LrFileUtils.readFile, path)
+    local ok, content = safeCall(LrFileUtils.readFile, path)
     if ok and type(content) == "string" then
         return content
     end
-    return nil
-end
-
-local function getWindowsFallbackTempDir()
-    local sysRoot = os.getenv("SystemRoot")
-    if type(sysRoot) == "string" and sysRoot ~= "" then
-        return sysRoot .. "\\Temp"
+    local fh = io.open(path, "rb")
+    if fh then
+        local raw = fh:read("*a")
+        fh:close()
+        if type(raw) == "string" then
+            return raw
+        end
     end
     return nil
 end
 
--- Create a temp file with io.open; on Windows fall back to %SystemRoot%\Temp
--- if non-ASCII usernames break ANSI fopen().
+local function tryWriteAndVerify(dir, baseName, content)
+    local filePath = LrPathUtils.child(dir, baseName)
+    local ok, err = writeTextFile(filePath, content)
+    if not ok then
+        safeDeleteFile(filePath)
+        return nil, err
+    end
+    local readBack = readTextFile(filePath)
+    if readBack == nil or readBack ~= content then
+        safeDeleteFile(filePath)
+        return nil, "Failed to verify round-trip readability of temporary file"
+    end
+    return filePath, nil
+end
+
+-- Create a temp file with io.open and verify round-trip readability; on Windows
+-- fall back across static ASCII directories if non-ASCII usernames break ANSI fopen().
 local function writeTempFileWithFallback(baseName, content, isWin)
     local primaryDir = LrPathUtils.getStandardFilePath("temp")
     if type(primaryDir) == "string" and primaryDir ~= "" then
-        local primaryPath = LrPathUtils.child(primaryDir, baseName)
-        local ok, err = writeTextFile(primaryPath, content)
-        if ok then
+        local primaryPath, err = tryWriteAndVerify(primaryDir, baseName, content)
+        if primaryPath then
             return primaryDir, primaryPath, nil
         end
         if not isWin then
@@ -110,15 +132,13 @@ local function writeTempFileWithFallback(baseName, content, isWin)
         return nil, nil, "Standard temp directory is unavailable"
     end
 
-    -- Windows ASCII temp fallback
-    local fallbackDir = getWindowsFallbackTempDir()
-    if fallbackDir then
-        local fallbackPath = LrPathUtils.child(fallbackDir, baseName)
-        local ok, err = writeTextFile(fallbackPath, content)
-        if ok then
+    -- Windows ASCII temp fallback (attempt direct write + readback without exists pre-check)
+    for i = 1, #WINDOWS_FALLBACK_TEMP_DIRS do
+        local fallbackDir = WINDOWS_FALLBACK_TEMP_DIRS[i]
+        local fallbackPath = tryWriteAndVerify(fallbackDir, baseName, content)
+        if fallbackPath then
             return fallbackDir, fallbackPath, nil
         end
-        return nil, nil, err
     end
 
     return nil, nil, "No writable temporary directory available"
@@ -204,13 +224,30 @@ function M.resolveMatcherScript()
         return nil, "Plugin path (_PLUGIN.path) is unavailable"
     end
 
-    local bundledDir = LrPathUtils.child(pluginPath, "python")
+    local clean = pluginPath
+    if LrPathUtils and type(LrPathUtils.standardizePath) == "function" then
+        local okStd, stdPath = safeCall(LrPathUtils.standardizePath, pluginPath)
+        if okStd and type(stdPath) == "string" and stdPath ~= "" then
+            clean = stdPath
+        end
+    end
+
+    while #clean > 1 and not string.match(clean, "^[A-Za-z]:[/\\]$") do
+        local lastCh = string.sub(clean, -1)
+        if lastCh == "/" or lastCh == "\\" then
+            clean = string.sub(clean, 1, -2)
+        else
+            break
+        end
+    end
+
+    local bundledDir = LrPathUtils.child(clean, "python")
     local bundledScript = LrPathUtils.child(bundledDir, "matcher_cli.py")
     if LrFileUtils.exists(bundledScript) == "file" then
         return bundledScript, nil
     end
 
-    local parentDir = LrPathUtils.parent(pluginPath)
+    local parentDir = LrPathUtils.parent(clean)
     if type(parentDir) == "string" and parentDir ~= "" then
         local devDir = LrPathUtils.child(parentDir, "python")
         local devScript = LrPathUtils.child(devDir, "matcher_cli.py")

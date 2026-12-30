@@ -37,6 +37,10 @@ if prefs.skipExistingGps == nil then
     prefs.skipExistingGps = true
 end
 
+if prefs.overrideExifTz == nil then
+    prefs.overrideExifTz = false
+end
+
 if prefs.lastTimelinePath == nil then
     prefs.lastTimelinePath = ""
 end

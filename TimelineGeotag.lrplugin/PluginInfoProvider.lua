@@ -87,6 +87,12 @@ function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
         end
     end
 
+    local function safeSetProperty(key, value)
+        LrTasks.pcall(function()
+            propertyTable[key] = value
+        end)
+    end
+
     local function onTestPython()
         if not propertyTable.tgNotTesting then
             return
@@ -95,8 +101,12 @@ function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
 
         LrTasks.startAsyncTask(function()
             local curLoc = currentLocale()
-            local okRun, runErr = pcall(function()
-                prefs.pythonPath = trimString(propertyTable.tgPythonPath)
+            local okRun, runErr = LrTasks.pcall(function()
+                local rawPath = ""
+                LrTasks.pcall(function()
+                    rawPath = trimString(propertyTable.tgPythonPath)
+                end)
+                prefs.pythonPath = rawPath
                 local pyInfo, pyErr = PythonRunner.findPython(prefs, true)
                 if pyInfo then
                     local displayPath = pyInfo.display or pyInfo.exe or ""
@@ -104,28 +114,28 @@ function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
                         displayPath = displayPath .. " (Python " .. pyInfo.version .. ")"
                     end
                     if prefs.pythonPath == "" then
-                        propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusAuto", {
+                        safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusAuto", {
                             path = displayPath,
-                        })
+                        }))
                     else
-                        propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusOk", {
+                        safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusOk", {
                             path = displayPath,
-                        })
+                        }))
                     end
                 else
                     local detail = (pyErr and pyErr.error_message)
                         or i18n.t(curLoc, "Error/PythonNotFound")
-                    propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusFail", {
+                    safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusFail", {
                         detail = detail,
-                    })
+                    }))
                 end
             end)
             if not okRun then
-                propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusFail", {
+                safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusFail", {
                     detail = tostring(runErr),
-                })
+                }))
             end
-            propertyTable.tgNotTesting = true
+            safeSetProperty("tgNotTesting", true)
         end)
     end
 

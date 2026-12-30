@@ -74,6 +74,8 @@ _MATCHED_TIERS = frozenset(
     }
 )
 
+_LOW_QUALITY_SIGNAL_SOURCES = frozenset({"CELL", "CELL_TOWER", "CELLULAR"})
+
 
 class MatcherError(Exception):
     """Structured domain error mapped directly to IPC error JSON."""
@@ -416,6 +418,20 @@ def _extract_accuracy(obj: Mapping[str, Any]) -> Optional[float]:
     return None
 
 
+def _extract_signal_source(
+    obj: Mapping[str, Any],
+    fallback_obj: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Extract normalized uppercase signal source from obj or optional fallback_obj."""
+    for candidate in (obj, fallback_obj) if fallback_obj is not None else (obj,):
+        raw = candidate.get("source")
+        if isinstance(raw, str):
+            normalized = raw.strip().upper()
+            if normalized:
+                return normalized
+    return ""
+
+
 def _parse_optional_iso(value: Any) -> Optional[float]:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -641,6 +657,8 @@ def _parse_semantic_segments(
                 if isinstance(top_cand, Mapping):
                     coords = parse_latlng(top_cand.get("placeLocation"))
                     prob = _parse_finite_float(top_cand.get("probability"))
+                if coords is None:
+                    coords = parse_latlng(visit_obj.get("placeLocation"))
                 if prob is None:
                     prob = _parse_finite_float(visit_obj.get("probability"))
                 if coords is None:
@@ -713,8 +731,12 @@ def _parse_semantic_segments(
                 skipped += 1
             else:
                 dur = pv.get("duration") if isinstance(pv.get("duration"), Mapping) else {}
-                v_start = _parse_optional_iso(dur.get("startTimestamp")) or _parse_optional_iso(dur.get("startTimestampMs"))
-                v_end = _parse_optional_iso(dur.get("endTimestamp")) or _parse_optional_iso(dur.get("endTimestampMs"))
+                v_start = _parse_optional_iso(dur.get("startTimestamp"))
+                if v_start is None:
+                    v_start = _parse_optional_iso(dur.get("startTimestampMs"))
+                v_end = _parse_optional_iso(dur.get("endTimestamp"))
+                if v_end is None:
+                    v_end = _parse_optional_iso(dur.get("endTimestampMs"))
                 if v_start is None and dur.get("startTimestampMs") is not None:
                     ms = _parse_finite_float(dur.get("startTimestampMs"))
                     v_start = ms / 1000.0 if ms is not None else None
@@ -800,11 +822,18 @@ def _parse_raw_signals(
 
         acc = _extract_accuracy(pos)
         alt = _extract_altitude(pos)
-        acc_sort = acc if (acc is not None and acc >= 0.0) else math.inf
+        is_low_quality_source = (
+            _extract_signal_source(pos, sig) in _LOW_QUALITY_SIGNAL_SOURCES
+        )
+        acc_sort = (
+            math.inf
+            if is_low_quality_source
+            else (acc if (acc is not None and acc >= 0.0) else math.inf)
+        )
 
         pt = (ts, acc_sort, coords[0], coords[1], alt)
         path_raw.append(pt)
-        if acc is not None and 0.0 <= acc <= max_accuracy_meters:
+        if not is_low_quality_source and acc is not None and 0.0 <= acc <= max_accuracy_meters:
             hp_raw.append((ts, acc, coords[0], coords[1], alt))
 
     return skipped, ignored
@@ -832,11 +861,18 @@ def _parse_legacy_records(
 
         acc = _extract_accuracy(loc)
         alt = _extract_altitude(loc)
-        acc_sort = acc if (acc is not None and acc >= 0.0) else math.inf
+        is_low_quality_source = (
+            _extract_signal_source(loc) in _LOW_QUALITY_SIGNAL_SOURCES
+        )
+        acc_sort = (
+            math.inf
+            if is_low_quality_source
+            else (acc if (acc is not None and acc >= 0.0) else math.inf)
+        )
 
         pt = (ts, acc_sort, coords[0], coords[1], alt)
         path_raw.append(pt)
-        if acc is not None and 0.0 <= acc <= max_accuracy_meters:
+        if not is_low_quality_source and acc is not None and 0.0 <= acc <= max_accuracy_meters:
             hp_raw.append((ts, acc, coords[0], coords[1], alt))
 
     return skipped
@@ -1017,6 +1053,7 @@ def match_photo(
     clock_drift_sec: int,
     max_gap_minutes: float = DEFAULT_MAX_GAP_MINUTES,
     skip_existing_gps: bool = True,
+    override_exif_tz: bool = False,
 ) -> MatchResult:
     """Match a single photo against TimelineIndex using the 3-tier hybrid algorithm."""
     photo_id = str(photo.get("id", ""))
@@ -1025,7 +1062,11 @@ def match_photo(
 
     exif_tz_raw = photo.get("exif_tz_offset_sec")
     exif_tz_val = _parse_finite_float(exif_tz_raw) if exif_tz_raw is not None else None
-    effective_tz = int(round(exif_tz_val)) if exif_tz_val is not None else tz_offset_sec
+    effective_tz = (
+        tz_offset_sec
+        if (override_exif_tz or exif_tz_val is None)
+        else int(round(exif_tz_val))
+    )
 
     t_utc: Optional[float] = None
     utc_iso: Optional[str] = None
@@ -1242,7 +1283,9 @@ def match_photo(
     )
 
 
-def _validate_and_extract_config(request: Mapping[str, Any]) -> tuple[str, int, int, float, float, bool, list[Mapping[str, Any]]]:
+def _validate_and_extract_config(
+    request: Mapping[str, Any],
+) -> tuple[str, int, int, float, float, bool, bool, list[Mapping[str, Any]]]:
     if not isinstance(request, Mapping):
         raise MatcherError("INVALID_INPUT", "Request payload must be a JSON object.")
 
@@ -1297,6 +1340,10 @@ def _validate_and_extract_config(request: Mapping[str, Any]) -> tuple[str, int, 
     if not isinstance(skip_existing_gps, bool):
         raise MatcherError("INVALID_INPUT", "config.skip_existing_gps must be a boolean.")
 
+    override_exif_tz = config.get("override_exif_tz", False)
+    if not isinstance(override_exif_tz, bool):
+        raise MatcherError("INVALID_INPUT", "config.override_exif_tz must be a boolean.")
+
     dry_run = config.get("dry_run", False)
     if not isinstance(dry_run, bool):
         raise MatcherError("INVALID_INPUT", "config.dry_run must be a boolean.")
@@ -1315,6 +1362,7 @@ def _validate_and_extract_config(request: Mapping[str, Any]) -> tuple[str, int, 
         max_gap_minutes,
         max_accuracy_meters,
         skip_existing_gps,
+        override_exif_tz,
         photos,
     )
 
@@ -1328,6 +1376,7 @@ def process_request(request: Mapping[str, Any]) -> dict[str, Any]:
         max_gap_minutes,
         max_accuracy_meters,
         skip_existing_gps,
+        override_exif_tz,
         photos,
     ) = _validate_and_extract_config(request)
 
@@ -1351,6 +1400,7 @@ def process_request(request: Mapping[str, Any]) -> dict[str, Any]:
             clock_drift_sec=clock_drift_sec,
             max_gap_minutes=max_gap_minutes,
             skip_existing_gps=skip_existing_gps,
+            override_exif_tz=override_exif_tz,
         )
 
         if res.tier == "TIER1_HIGH_PRECISION":

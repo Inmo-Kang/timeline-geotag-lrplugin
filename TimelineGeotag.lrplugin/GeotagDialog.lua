@@ -114,6 +114,9 @@ local REASON_KEYS = {
     OUT_OF_RANGE = "Tier/Reason_OUT_OF_RANGE",
 }
 
+local WRITE_YIELD_INTERVAL = 25
+local WRITE_CAPTION_INTERVAL = 20
+
 --------------------------------------------------------------------------------
 -- General Helpers (Locale-Safe, Zero Direct tonumber / Float Format)
 --------------------------------------------------------------------------------
@@ -238,6 +241,7 @@ local function computeFingerprint(data)
         trimString(data.timelinePath),
         tostring(data.scope or ""),
         tostring(data.tzOffset or ""),
+        tostring(data.overrideExifTz == true),
         trimString(data.clockDrift),
         trimString(tostring(data.maxGapMinutes or "")),
         trimString(tostring(data.maxAccuracyMeters or "")),
@@ -314,10 +318,13 @@ local function extractCaptureTime(meta)
         end
     end
 
-    -- Priority 2: numeric dateTimeOriginal via LrDate.timeToUserFormat wall-clock fallback
+    -- Priority 2: numeric dateTimeOriginal via LrDate.timeToUserFormat wall-clock fallback.
+    -- LrC encodes EXIF dateTimeOriginal using the host OS local timezone into Cocoa UTC seconds,
+    -- so isGMT = false is the exact mathematical inverse that recovers the camera wall-clock
+    -- string and cancels the host OS offset before timeFromComponents(..., 0).
     local rawTime = meta.dateTimeOriginal
     if isFiniteNumber(rawTime) then
-        local okFmt, wallStr = pcall(LrDate.timeToUserFormat, rawTime, "%Y-%m-%d %H:%M:%S")
+        local okFmt, wallStr = pcall(LrDate.timeToUserFormat, rawTime, "%Y-%m-%d %H:%M:%S", false)
         if okFmt and type(wallStr) == "string" then
             local yS, moS, dS, hS, miS, sS = string.match(
                 wallStr,
@@ -705,6 +712,11 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
     local dialogResult = nil
 
     LrFunctionContext.callWithContext("TimelineGeotag.DialogSession", function(dlgContext)
+        local dialogClosed = false
+        dlgContext:addCleanupHandler(function()
+            dialogClosed = true
+        end)
+
         local f = LrView.osFactory()
         local props = LrBinding.makePropertyTable(dlgContext)
 
@@ -712,6 +724,7 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
         props.scope = state.scope
         props.timelinePath = state.timelinePath
         props.tzOffset = state.tzOffset
+        props.overrideExifTz = state.overrideExifTz
         props.clockDrift = state.clockDrift
         props.maxGapMinutes = state.maxGapMinutes
         props.maxAccuracyMeters = state.maxAccuracyMeters
@@ -757,6 +770,7 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
             state.scope = props.scope
             state.timelinePath = props.timelinePath
             state.tzOffset = props.tzOffset
+            state.overrideExifTz = props.overrideExifTz
             state.clockDrift = props.clockDrift
             state.maxGapMinutes = props.maxGapMinutes
             state.maxAccuracyMeters = props.maxAccuracyMeters
@@ -781,6 +795,7 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
             "scope",
             "timelinePath",
             "tzOffset",
+            "overrideExifTz",
             "clockDrift",
             "maxGapMinutes",
             "maxAccuracyMeters",
@@ -835,6 +850,7 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
             -- Persist validated preferences for future sessions
             prefs.lastTimelinePath = pathStr
             prefs.tzOffset = tzStr
+            prefs.overrideExifTz = props.overrideExifTz == true
             prefs.clockDrift = normalizedDrift
             prefs.maxGapMinutes = gapNum
             prefs.maxAccuracyMeters = accNum
@@ -844,6 +860,7 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                 timelinePath = pathStr,
                 scopeInfo = scopeInfo,
                 tzOffset = tzStr,
+                overrideExifTz = props.overrideExifTz == true,
                 clockDrift = normalizedDrift,
                 maxGapMinutes = gapNum,
                 maxAccuracyMeters = accNum,
@@ -858,6 +875,7 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                 timeline_path = validated.timelinePath,
                 config = {
                     tz_offset = validated.tzOffset,
+                    override_exif_tz = validated.overrideExifTz == true,
                     clock_drift = validated.clockDrift,
                     max_gap_minutes = validated.maxGapMinutes,
                     max_accuracy_meters = validated.maxAccuracyMeters,
@@ -885,7 +903,7 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
         end
 
         local function onPreviewAction()
-            if props.isBusy then
+            if props.isBusy or dialogClosed then
                 return
             end
             setBusy(true)
@@ -893,8 +911,14 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
             state.statusText = props.statusText
 
             LrTasks.startAsyncTask(function()
-                local okTask, taskErr = pcall(function()
+                local okTask, taskErr = LrTasks.pcall(function()
+                    if dialogClosed then
+                        return
+                    end
                     local validated, valErr = validateInputsAndPersist()
+                    if dialogClosed then
+                        return
+                    end
                     if not validated then
                         props.statusText = valErr
                         state.statusText = valErr
@@ -904,6 +928,9 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
 
                     local payload = buildRequestPayload(validated, true)
                     local result, runErr = PythonRunner.runMatcher(payload, prefs)
+                    if dialogClosed then
+                        return
+                    end
                     if type(result) ~= "table" or result.status ~= "ok" then
                         local msg = translateEngineError(locale, result, runErr, state)
                         props.statusText = msg
@@ -931,18 +958,20 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                     state.statusText = props.statusText
                 end)
 
-                if not okTask then
+                if not okTask and not dialogClosed then
                     local msg = i18n.t(locale, "Error/Unknown", { detail = tostring(taskErr) })
                     props.statusText = msg
                     state.statusText = msg
                     LrDialogs.message(i18n.t(locale, "Error/Title"), msg, "critical")
                 end
-                setBusy(false)
+                if not dialogClosed then
+                    setBusy(false)
+                end
             end)
         end
 
         local function onApplyAction()
-            if props.isBusy then
+            if props.isBusy or dialogClosed then
                 return
             end
             setBusy(true)
@@ -950,8 +979,14 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
             state.statusText = props.statusText
 
             LrTasks.startAsyncTask(function()
-                local okTask, taskErr = pcall(function()
+                local okTask, taskErr = LrTasks.pcall(function()
+                    if dialogClosed then
+                        return
+                    end
                     local validated, valErr = validateInputsAndPersist()
+                    if dialogClosed then
+                        return
+                    end
                     if not validated then
                         props.statusText = valErr
                         state.statusText = valErr
@@ -967,6 +1002,9 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                     else
                         local payload = buildRequestPayload(validated, false)
                         local runRes, runErr = PythonRunner.runMatcher(payload, prefs)
+                        if dialogClosed then
+                            return
+                        end
                         if type(runRes) ~= "table" or runRes.status ~= "ok" then
                             local msg = translateEngineError(locale, runRes, runErr, state)
                             props.statusText = msg
@@ -1006,6 +1044,10 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                         end
                     end
 
+                    if dialogClosed then
+                        return
+                    end
+
                     if #writable == 0 then
                         local msg = i18n.t(locale, "Status/ApplyNothingToWrite")
                         props.statusText = msg
@@ -1020,15 +1062,15 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                         i18n.t(locale, "Dialog/OkButton"),
                         i18n.t(locale, "Dialog/CancelButton")
                     )
+                    if dialogClosed then
+                        return
+                    end
                     if confirmChoice ~= "ok" then
                         props.statusText = i18n.t(locale, "Status/Ready")
                         state.statusText = props.statusText
                         return
                     end
 
-                    local progressScope = LrProgressScope({
-                        title = i18n.t(locale, "Dialog/ProgressTitle"),
-                    })
                     local undoActionName = i18n.t(locale, "Dialog/UndoActionName", {
                         count = #writable,
                     })
@@ -1037,46 +1079,64 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                     local failedCount = 0
                     local wasCanceled = false
                     local writtenIds = {}
+                    local writeResult = nil
 
-                    local writeResult = catalog:withWriteAccessDo(undoActionName, function()
-                        for i = 1, #writable do
-                            if progressScope:isCanceled() then
-                                wasCanceled = true
-                                break
-                            end
+                    LrFunctionContext.callWithContext("TimelineGeotag.ApplyProgress", function(progressCtx)
+                        local progressScope = LrProgressScope({
+                            title = i18n.t(locale, "Dialog/ProgressTitle"),
+                            functionContext = progressCtx,
+                        })
 
-                            local entry = writable[i]
-                            progressScope:setPortionComplete(i - 1, #writable)
-                            progressScope:setCaption(i18n.t(locale, "Dialog/ProgressCaption", {
-                                current = i,
-                                total = #writable,
-                                filename = entry.filename,
-                            }))
-
-                            local okGps = pcall(function()
-                                entry.photo:setRawMetadata("gps", {
-                                    latitude = entry.lat,
-                                    longitude = entry.lon,
-                                })
-                            end)
-
-                            if okGps then
-                                if entry.alt ~= nil then
-                                    pcall(function()
-                                        entry.photo:setRawMetadata("gpsAltitude", entry.alt)
-                                    end)
+                        local total = #writable
+                        writeResult = catalog:withWriteAccessDo(undoActionName, function()
+                            for i = 1, total do
+                                if progressScope:isCanceled() then
+                                    wasCanceled = true
+                                    break
                                 end
-                                appliedCount = appliedCount + 1
-                                writtenIds[entry.id] = true
-                            else
-                                failedCount = failedCount + 1
+
+                                local entry = writable[i]
+                                progressScope:setPortionComplete(i - 1, total)
+                                if i == 1 or i == total or (i % WRITE_CAPTION_INTERVAL == 0) then
+                                    progressScope:setCaption(i18n.t(locale, "Dialog/ProgressCaption", {
+                                        current = i,
+                                        total = total,
+                                        filename = entry.filename,
+                                    }))
+                                end
+
+                                local okGps = LrTasks.pcall(function()
+                                    entry.photo:setRawMetadata("gps", {
+                                        latitude = entry.lat,
+                                        longitude = entry.lon,
+                                    })
+                                end)
+
+                                if okGps then
+                                    if entry.alt ~= nil then
+                                        LrTasks.pcall(function()
+                                            entry.photo:setRawMetadata("gpsAltitude", entry.alt)
+                                        end)
+                                    end
+                                    appliedCount = appliedCount + 1
+                                    writtenIds[entry.id] = true
+                                else
+                                    failedCount = failedCount + 1
+                                end
+
+                                progressScope:setPortionComplete(i, total)
+                                if i % WRITE_YIELD_INTERVAL == 0 then
+                                    LrTasks.yield()
+                                end
                             end
+                        end, { timeout = 30 })
 
-                            progressScope:setPortionComplete(i, #writable)
-                        end
-                    end, { timeout = 30 })
+                        progressScope:done()
+                    end)
 
-                    progressScope:done()
+                    if dialogClosed then
+                        return
+                    end
 
                     if writeResult ~= "executed" then
                         local errText = i18n.t(locale, "Error/CatalogWriteAborted", {
@@ -1141,13 +1201,15 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                     end
                 end)
 
-                if not okTask then
+                if not okTask and not dialogClosed then
                     local msg = i18n.t(locale, "Error/Unknown", { detail = tostring(taskErr) })
                     props.statusText = msg
                     state.statusText = msg
                     LrDialogs.message(i18n.t(locale, "Error/Title"), msg, "critical")
                 end
-                setBusy(false)
+                if not dialogClosed then
+                    setBusy(false)
+                end
             end)
         end
 
@@ -1352,6 +1414,35 @@ local function presentSingleDialog(state, scopes, catalog, prefs)
                     },
                     f:static_text {
                         title = i18n.t(locale, "Dialog/TimezoneHelp"),
+                        font = "<system/small>",
+                        fill_horizontal = 1,
+                        width_in_chars = 56,
+                        height_in_lines = 2,
+                    },
+                },
+
+                f:row {
+                    spacing = f:label_spacing(),
+                    f:static_text {
+                        title = i18n.t(locale, "Dialog/OverrideExifTzLabel"),
+                        width = LrView.share("label_width"),
+                        alignment = "right",
+                    },
+                    f:checkbox {
+                        title = i18n.t(locale, "Dialog/OverrideExifTzCheckbox"),
+                        value = bind("overrideExifTz"),
+                        enabled = bind("notBusy"),
+                    },
+                },
+
+                f:row {
+                    spacing = f:label_spacing(),
+                    f:static_text {
+                        title = "",
+                        width = LrView.share("label_width"),
+                    },
+                    f:static_text {
+                        title = i18n.t(locale, "Dialog/OverrideExifTzHelp"),
                         font = "<system/small>",
                         fill_horizontal = 1,
                         width_in_chars = 56,
@@ -1567,6 +1658,22 @@ end
 -- Top-Level Entry Point (Async Task)
 --------------------------------------------------------------------------------
 
+local function fetchRawMetadataSafe(catalog, unionPhotos)
+    local ok, res = LrTasks.pcall(function()
+        return catalog:batchGetRawMetadata(
+            unionPhotos,
+            { "dateTimeOriginalISO8601", "dateTimeOriginal", "gps", "isVideo" }
+        )
+    end)
+    if ok and type(res) == "table" then
+        return res
+    end
+    return catalog:batchGetRawMetadata(
+        unionPhotos,
+        { "dateTimeOriginal", "gps", "isVideo" }
+    )
+end
+
 local function runGeotagDialog()
     local prefs = LrPrefs.prefsForPlugin()
     local langPref = (type(prefs.language) == "string" and prefs.language ~= "")
@@ -1574,7 +1681,7 @@ local function runGeotagDialog()
         or "auto"
     local initialLocale = i18n.resolveLocale(langPref)
 
-    local okMain, mainErr = pcall(function()
+    local okMain, mainErr = LrTasks.pcall(function()
         local catalog = LrApplication.activeCatalog()
         local selectedPhotos = catalog:getTargetPhotos() or {}
         local allPhotos = catalog:getMultipleSelectedOrAllPhotos() or {}
@@ -1608,10 +1715,7 @@ local function runGeotagDialog()
         appendUnique(allPhotos)
         appendUnique(selectedPhotos)
 
-        local rawMetaMap = catalog:batchGetRawMetadata(
-            unionPhotos,
-            { "dateTimeOriginalISO8601", "dateTimeOriginal", "gps", "isVideo" }
-        )
+        local rawMetaMap = fetchRawMetadataSafe(catalog, unionPhotos)
         local fmtMetaMap = catalog:batchGetFormattedMetadata(
             unionPhotos,
             { "fileName" }
@@ -1653,12 +1757,14 @@ local function runGeotagDialog()
         if prefs.skipExistingGps ~= nil then
             savedSkipGps = prefs.skipExistingGps == true
         end
+        local savedOverrideExifTz = (prefs.overrideExifTz == true)
 
         local state = {
             languagePref = langPref,
             scope = initialScope,
             timelinePath = (type(prefs.lastTimelinePath) == "string") and prefs.lastTimelinePath or "",
             tzOffset = savedTz,
+            overrideExifTz = savedOverrideExifTz,
             clockDrift = savedDrift,
             maxGapMinutes = LocaleSafeJson.safeFormatNumber(savedGap),
             maxAccuracyMeters = LocaleSafeJson.safeFormatNumber(savedAcc),
