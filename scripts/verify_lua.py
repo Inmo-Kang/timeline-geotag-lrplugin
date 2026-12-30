@@ -32,13 +32,16 @@ Checks performed on all TimelineGeotag.lrplugin/*.lua files, TranslatedStrings_*
  14. PythonRunner.lua hybrid runtime invariants: forbids `xattr -d` / `xattr -dr`
      in string literals (never strip Gatekeeper quarantine in executable code) and
      verifies `resolveBundledBinary`, `buildMatcherCommand`, and `findRuntime` exist.
- 15. Optional `luac -p` bytecode syntax check if `luac` is installed in PATH.
+ 15. Info.lua metadata check: verifies `LrPluginInfoUrl` is declared as the expected
+     GitHub repository URL string literal.
+ 16. Optional `luac5.1 -p` / `luac -p` bytecode syntax check (preferring `luac5.1`).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -49,6 +52,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 ALLOWED_METADATA_KEYS: Set[str] = {"gps", "gpsAltitude"}
 FORBIDDEN_NETWORK_MODULES: Set[str] = {"LrHttp", "LrSocket"}
+EXPECTED_PLUGIN_INFO_URL = "https://github.com/Inmo-Kang/timeline-geotag-lrplugin"
 SUPPORTED_LOCALES: Tuple[str, ...] = ("en", "ko", "es", "ja", "zh_cn", "zh_tw")
 LOC_PREFIX = "$$$/TimelineGeotag/"
 FLOAT_FORMAT_RE = re.compile(r"%[-+ #0]*\d*(?:\.\d+)?[fFeEgGaA]")
@@ -810,6 +814,46 @@ def check_python_runner_invariants(filename: str, tokens: Sequence[Token]) -> Li
     return errors
 
 
+def check_info_lua_metadata(filename: str, tokens: Sequence[Token]) -> List[str]:
+    """Verify Info.lua declares LrPluginInfoUrl with the expected GitHub repository URL."""
+    if filename != "Info.lua":
+        return []
+
+    errors: List[str] = []
+    n = len(tokens)
+    found = False
+
+    for idx, tok in enumerate(tokens):
+        if tok.kind == "IDENT" and tok.value == "LrPluginInfoUrl":
+            prev_tok = tokens[idx - 1] if idx > 0 else None
+            if prev_tok is not None and prev_tok.kind == "PUNCT" and prev_tok.value in (".", ":"):
+                continue
+            if (
+                idx + 2 < n
+                and tokens[idx + 1].kind == "PUNCT"
+                and tokens[idx + 1].value == "="
+            ):
+                found = True
+                val_tok = tokens[idx + 2]
+                if val_tok.kind != "STRING" or not val_tok.value.strip():
+                    errors.append(
+                        f"line {tok.line}: LrPluginInfoUrl must be a non-empty string literal "
+                        f"({EXPECTED_PLUGIN_INFO_URL!r})"
+                    )
+                elif val_tok.value != EXPECTED_PLUGIN_INFO_URL:
+                    errors.append(
+                        f"line {tok.line}: LrPluginInfoUrl must equal {EXPECTED_PLUGIN_INFO_URL!r}, "
+                        f"got {val_tok.value!r}"
+                    )
+
+    if not found:
+        errors.append(
+            f"Info.lua missing required LrPluginInfoUrl = {EXPECTED_PLUGIN_INFO_URL!r}"
+        )
+
+    return errors
+
+
 def _is_global_ident(tokens: Sequence[Token], idx: int) -> bool:
     """Return True if tokens[idx] is a non-member identifier or accessed via _G.<ident>."""
     if idx <= 0:
@@ -1440,6 +1484,43 @@ def verify_matcher_ssot(repo_root: Path) -> List[str]:
     return errors
 
 
+def _detect_luac(repo_root: Path) -> Tuple[Optional[str], bool, str]:
+    """Find preferred luac binary (luac5.1 before luac) and check if version is Lua 5.1."""
+    candidates: List[str] = []
+    luac51_in_path = shutil.which("luac5.1")
+    if luac51_in_path:
+        candidates.append(luac51_in_path)
+    venv_luac51 = repo_root / ".venv-build" / "bin" / "luac5.1"
+    if venv_luac51.is_file() and os.access(venv_luac51, os.X_OK):
+        venv_str = str(venv_luac51)
+        if venv_str not in candidates:
+            candidates.append(venv_str)
+    generic_luac = shutil.which("luac")
+    if generic_luac and generic_luac not in candidates:
+        candidates.append(generic_luac)
+
+    for candidate in candidates:
+        version_line = ""
+        try:
+            proc = subprocess.run(
+                [candidate, "-v"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            first_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+            version_line = first_lines[0] if first_lines else ""
+        except (OSError, subprocess.SubprocessError):
+            version_line = ""
+        is_lua51 = "5.1" in version_line
+        return candidate, is_lua51, version_line
+
+    return None, False, ""
+
+
 def run_luac_check(luac_path: str, lua_file: Path) -> List[str]:
     """Run `luac -p` syntax validation on a single Lua file."""
     try:
@@ -1486,12 +1567,21 @@ def verify_repo(repo_root: Path) -> Tuple[bool, List[str]]:
     if not lua_files:
         return False, [f"[FAIL] No .lua files found in {plugin_dir}"]
 
-    luac_path = shutil.which("luac")
-    if luac_path:
-        report.append(f"[INFO] Found luac at {luac_path}; running `luac -p` alongside Python verifier.")
+    luac_path, luac_is_51, luac_version = _detect_luac(repo_root)
+    if luac_path and luac_is_51:
+        report.append(
+            f"[INFO] Found Lua 5.1 compiler at {luac_path} ({luac_version}); "
+            f"running Lua 5.1 bytecode check (`-p`) alongside Python verifier."
+        )
+    elif luac_path:
+        ver_note = f" ({luac_version})" if luac_version else ""
+        report.append(
+            f"[INFO] Found generic luac at {luac_path}{ver_note} (not Lua 5.1); "
+            f"running syntax check (`-p`) alongside built-in Lua 5.1 lexer/verifier."
+        )
     else:
         report.append(
-            "[INFO] `luac` not found in PATH; skipping external bytecode check "
+            "[INFO] `luac5.1` / `luac` not found in PATH; skipping external bytecode check "
             "and adjudicating via built-in Lua 5.1 lexer/verifier."
         )
 
@@ -1532,6 +1622,7 @@ def verify_repo(repo_root: Path) -> Tuple[bool, List[str]]:
         file_errors.extend(check_lrc_sdk_invariants(rel_name, tokens))
         file_errors.extend(check_offline_invariant(tokens))
         file_errors.extend(check_python_runner_invariants(rel_name, tokens))
+        file_errors.extend(check_info_lua_metadata(rel_name, tokens))
 
         if luac_path:
             file_errors.extend(run_luac_check(luac_path, lua_file))

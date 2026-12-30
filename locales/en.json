@@ -111,6 +111,7 @@
   "Prefs/LanguageHelp": "Choose Auto to follow Lightroom Classic, or select a language to switch immediately.",
   "Prefs/LanguageLabel": "Interface Language:",
   "Prefs/OfflineNotice": "100% offline processing. Zero network requests; runs via bundled standalone binary or Python 3.9+ standard library.",
+  "Prefs/OpenReleasesButton": "Open Releases & Updates Page...",
   "Prefs/PythonPathHelp": "Uses the bundled standalone binary automatically when available, falling back to Python 3.9+ (stdlib only). Set a manual binary or Python path only if needed.",
   "Prefs/PythonPathLabel": "Engine / Python 3 Path (Optional):",
   "Prefs/PythonPathPlaceholder": "Leave blank for automatic detection (Standalone Binary or Python 3.9+)",

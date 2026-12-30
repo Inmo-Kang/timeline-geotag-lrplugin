@@ -283,6 +283,14 @@ BUNDLED_MATCHER_MEMBER = "TimelineGeotag.lrplugin/python/matcher_cli.py"
 MAC_BIN_MEMBER = "TimelineGeotag.lrplugin/bin/mac/matcher_cli"
 WIN_BIN_MEMBER = "TimelineGeotag.lrplugin/bin/win/matcher_cli.exe"
 
+MAC_INSTALLER_MEMBER = "Install_or_Update_macOS.command"
+WIN_INSTALLER_MEMBER = "Install_or_Update_Windows.bat"
+LICENSE_MEMBER = "LICENSE"
+
+MAC_INSTALLER_SRC = repo_root / "installer" / MAC_INSTALLER_MEMBER
+WIN_INSTALLER_SRC = repo_root / "installer" / WIN_INSTALLER_MEMBER
+LICENSE_SRC = repo_root / LICENSE_MEMBER
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -322,6 +330,27 @@ def copy_clean_plugin_tree(src_root: Path, dst_root: Path) -> None:
             shutil.copy2(src_file, target_dir / fname)
 
 
+def required_root_files(variant: str) -> dict[str, Path]:
+    if variant == "macos":
+        return {
+            MAC_INSTALLER_MEMBER: MAC_INSTALLER_SRC,
+            LICENSE_MEMBER: LICENSE_SRC,
+        }
+    if variant == "windows":
+        return {
+            WIN_INSTALLER_MEMBER: WIN_INSTALLER_SRC,
+            LICENSE_MEMBER: LICENSE_SRC,
+        }
+    if variant == "lite":
+        return {
+            MAC_INSTALLER_MEMBER: MAC_INSTALLER_SRC,
+            WIN_INSTALLER_MEMBER: WIN_INSTALLER_SRC,
+            LICENSE_MEMBER: LICENSE_SRC,
+        }
+    sys.stderr.write(f"[ERROR] Unknown archive variant: {variant}\n")
+    sys.exit(1)
+
+
 def build_and_verify_zip(variant: str, binary_src: Optional[Path]) -> Path:
     zip_name = f"TimelineGeotag-v{version}-{variant}.zip"
     zip_path = dist_dir / zip_name
@@ -329,6 +358,15 @@ def build_and_verify_zip(variant: str, binary_src: Optional[Path]) -> Path:
     if binary_src is not None and not binary_src.is_file():
         sys.stderr.write(f"[ERROR] Standalone binary not found for '{variant}': {binary_src}\n")
         sys.exit(1)
+
+    root_files = required_root_files(variant)
+    for member_name, src_path in root_files.items():
+        if not src_path.is_file():
+            sys.stderr.write(
+                f"[ERROR] Required release root file missing for '{variant}': {src_path} "
+                f"(archive member '{member_name}')\n"
+            )
+            sys.exit(1)
 
     with tempfile.TemporaryDirectory(prefix=f"tg_stage_{variant}_") as tmp_dir:
         stage_root = Path(tmp_dir)
@@ -339,6 +377,10 @@ def build_and_verify_zip(variant: str, binary_src: Optional[Path]) -> Path:
         staged_py_dir = staged_plugin / "python"
         staged_py_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(matcher_cli_path, staged_py_dir / "matcher_cli.py")
+
+        # Stage platform one-click installer(s) and LICENSE at ZIP root
+        for member_name, src_path in root_files.items():
+            shutil.copy2(src_path, stage_root / member_name)
 
         expected_bin_member: Optional[str] = None
         if variant == "macos":
@@ -354,9 +396,9 @@ def build_and_verify_zip(variant: str, binary_src: Optional[Path]) -> Path:
             shutil.copy2(binary_src, staged_bin_dir / "matcher_cli.exe")
             expected_bin_member = WIN_BIN_MEMBER
 
-        # Collect files in deterministic sorted POSIX order
+        # Collect files in deterministic sorted POSIX order (root files + TimelineGeotag.lrplugin/)
         files_to_pack: list[tuple[str, Path]] = []
-        for cur_dir, dirnames, filenames in os.walk(staged_plugin):
+        for cur_dir, dirnames, filenames in os.walk(stage_root):
             dirnames.sort()
             cur_path = Path(cur_dir)
             for fname in sorted(filenames):
@@ -373,15 +415,17 @@ def build_and_verify_zip(variant: str, binary_src: Optional[Path]) -> Path:
                 zi = zipfile.ZipInfo(filename=arcname, date_time=zip_date_time(fpath))
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 zi.create_system = 3  # Unix permissions respected on macOS/POSIX
-                if arcname == MAC_BIN_MEMBER:
+                if arcname in (MAC_BIN_MEMBER, MAC_INSTALLER_MEMBER):
                     zi.external_attr = 0o100755 << 16
                 else:
                     zi.external_attr = 0o100644 << 16
                 zf.writestr(zi, fpath.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
 
-    # Verify archive integrity, structure, permissions, forbidden files, and SHA-256 parity
+    # Verify archive integrity, structure, permissions, EOLs, forbidden files, and SHA-256 parity
     src_matcher_sha = sha256_file(matcher_cli_path)
     src_bin_sha = sha256_file(binary_src) if binary_src is not None else None
+    src_root_shas = {name: sha256_file(path) for name, path in root_files.items()}
+    expected_top_levels = {"TimelineGeotag.lrplugin", *root_files.keys()}
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         corrupt = zf.testzip()
@@ -394,9 +438,23 @@ def build_and_verify_zip(variant: str, binary_src: Optional[Path]) -> Path:
             sys.stderr.write(f"[ERROR] Empty ZIP archive: {zip_path}\n")
             sys.exit(1)
 
-        bad_roots = [n for n in names if not n.startswith("TimelineGeotag.lrplugin/")]
-        if bad_roots:
-            sys.stderr.write(f"[ERROR] Unexpected top-level entries in {zip_name}: {bad_roots[:5]}\n")
+        top_levels = {n.split("/", 1)[0] for n in names}
+        if top_levels != expected_top_levels:
+            sys.stderr.write(
+                f"[ERROR] Top-level entry mismatch in {zip_name}: "
+                f"found={sorted(top_levels)} expected={sorted(expected_top_levels)}\n"
+            )
+            sys.exit(1)
+
+        bad_non_plugin = [
+            n
+            for n in names
+            if not n.startswith("TimelineGeotag.lrplugin/") and n not in root_files
+        ]
+        if bad_non_plugin:
+            sys.stderr.write(
+                f"[ERROR] Unexpected non-plugin entries in {zip_name}: {bad_non_plugin[:5]}\n"
+            )
             sys.exit(1)
 
         bad_files = [
@@ -407,6 +465,58 @@ def build_and_verify_zip(variant: str, binary_src: Optional[Path]) -> Path:
         if bad_files:
             sys.stderr.write(f"[ERROR] Forbidden artifacts found in {zip_name}: {bad_files}\n")
             sys.exit(1)
+
+        # Verify LICENSE & platform installer(s)
+        if LICENSE_MEMBER not in names:
+            sys.stderr.write(f"[ERROR] Missing {LICENSE_MEMBER} in {zip_name}\n")
+            sys.exit(1)
+
+        for member_name, expected_sha in src_root_shas.items():
+            if member_name not in names:
+                sys.stderr.write(f"[ERROR] Missing root file {member_name} in {zip_name}\n")
+                sys.exit(1)
+            raw_bytes = zf.read(member_name)
+            if not raw_bytes:
+                sys.stderr.write(f"[ERROR] Empty root file {member_name} in {zip_name}\n")
+                sys.exit(1)
+            if sha256_bytes(raw_bytes) != expected_sha:
+                sys.stderr.write(f"[ERROR] SHA-256 mismatch for {member_name} in {zip_name}\n")
+                sys.exit(1)
+
+            member_info = zf.getinfo(member_name)
+            member_mode = (member_info.external_attr >> 16) & 0o777
+            if member_name == MAC_INSTALLER_MEMBER:
+                if member_info.create_system != 3 or member_mode != 0o755:
+                    sys.stderr.write(
+                        f"[ERROR] Invalid POSIX metadata on {MAC_INSTALLER_MEMBER} in {zip_name}: "
+                        f"create_system={member_info.create_system}, mode={oct(member_mode)}\n"
+                    )
+                    sys.exit(1)
+                if b"\r" in raw_bytes:
+                    sys.stderr.write(
+                        f"[ERROR] {MAC_INSTALLER_MEMBER} in {zip_name} must use LF-only line endings (found CR)\n"
+                    )
+                    sys.exit(1)
+            elif member_name == WIN_INSTALLER_MEMBER:
+                if member_info.create_system != 3 or member_mode != 0o644:
+                    sys.stderr.write(
+                        f"[ERROR] Invalid POSIX metadata on {WIN_INSTALLER_MEMBER} in {zip_name}: "
+                        f"create_system={member_info.create_system}, mode={oct(member_mode)}\n"
+                    )
+                    sys.exit(1)
+                without_crlf = raw_bytes.replace(b"\r\n", b"")
+                if b"\r\n" not in raw_bytes or b"\n" in without_crlf or b"\r" in without_crlf:
+                    sys.stderr.write(
+                        f"[ERROR] {WIN_INSTALLER_MEMBER} in {zip_name} must use strict CRLF line endings\n"
+                    )
+                    sys.exit(1)
+            elif member_name == LICENSE_MEMBER:
+                if member_info.create_system != 3 or member_mode != 0o644:
+                    sys.stderr.write(
+                        f"[ERROR] Invalid POSIX metadata on {LICENSE_MEMBER} in {zip_name}: "
+                        f"create_system={member_info.create_system}, mode={oct(member_mode)}\n"
+                    )
+                    sys.exit(1)
 
         if BUNDLED_MATCHER_MEMBER not in names:
             sys.stderr.write(f"[ERROR] Missing {BUNDLED_MATCHER_MEMBER} in {zip_name}\n")

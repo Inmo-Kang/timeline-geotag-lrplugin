@@ -111,6 +111,7 @@
   "Prefs/LanguageHelp": "「自動」は Lightroom Classic の表示言語に従います。任意の言語を選ぶと即座に切り替わります。",
   "Prefs/LanguageLabel": "インターフェース言語:",
   "Prefs/OfflineNotice": "100% オフライン処理。ネットワーク通信は一切行わず、内蔵スタンドアロンバイナリまたは Python 3.9+ 標準ライブラリのみで動作します。",
+  "Prefs/OpenReleasesButton": "リリース・更新ページを開く...",
   "Prefs/PythonPathHelp": "内蔵スタンドアロンバイナリが利用可能な場合は自動で優先使用し、利用できない場合は Python 3.9+（標準ライブラリのみ）へフォールバックします。必要な場合のみバイナリまたは Python のパスを手動で指定してください。",
   "Prefs/PythonPathLabel": "エンジン / Python 3 パス（任意）:",
   "Prefs/PythonPathPlaceholder": "空欄の場合は自動検出（内蔵バイナリまたは Python 3.9+）",

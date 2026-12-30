@@ -111,6 +111,7 @@
   "Prefs/LanguageHelp": "选择“自动”以跟随 Lightroom Classic 语言，或选择任意语言立即切换。",
   "Prefs/LanguageLabel": "界面语言：",
   "Prefs/OfflineNotice": "100% 离线处理，无任何网络请求；仅通过内置独立二进制文件或 Python 3.9+ 标准库运行。",
+  "Prefs/OpenReleasesButton": "打开发布与更新页面...",
   "Prefs/PythonPathHelp": "可用时自动优先使用内置独立二进制文件，否则回退至 Python 3.9+（仅标准库）。仅在需要时手动指定二进制文件或 Python 路径。",
   "Prefs/PythonPathLabel": "引擎 / Python 3 路径（可选）：",
   "Prefs/PythonPathPlaceholder": "留空以自动检测（内置独立二进制文件或 Python 3.9+）",

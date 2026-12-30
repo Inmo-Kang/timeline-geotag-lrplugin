@@ -115,7 +115,7 @@ class TestLocaleSSOTParity(unittest.TestCase):
 
     def test_all_six_locales_exist_and_match_keys_1_to_1(self) -> None:
         base_keys = set(self.locales["en"].keys())
-        self.assertGreaterEqual(len(base_keys), 140)
+        self.assertEqual(len(base_keys), 141)
         for required_key in (
             "Dialog/OverrideExifTzLabel",
             "Dialog/OverrideExifTzCheckbox",
@@ -128,6 +128,7 @@ class TestLocaleSSOTParity(unittest.TestCase):
             "Prefs/EngineStatusPythonCustom",
             "Prefs/EngineFallbackQuarantined",
             "Prefs/EngineFallbackPermission",
+            "Prefs/OpenReleasesButton",
         ):
             self.assertIn(required_key, base_keys)
 
@@ -572,6 +573,23 @@ class TestVerifyLuaNegativeDetection(unittest.TestCase):
             combined = proc.stdout + proc.stderr
             self.assertEqual(proc.returncode, 1, msg=combined)
             self.assertIn("SSOT anti-drift violation", combined)
+
+    def test_rejects_missing_or_wrong_info_lua_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = _copy_temp_repo(Path(tmpdir))
+            info_lua = tmp_root / "TimelineGeotag.lrplugin" / "Info.lua"
+            orig = info_lua.read_text(encoding="utf-8")
+            tampered = orig.replace(
+                'LrPluginInfoUrl = "https://github.com/Inmo-Kang/timeline-geotag-lrplugin",',
+                'LrPluginInfoUrl = "https://example.invalid/wrong",',
+            )
+            self.assertNotEqual(tampered, orig)
+            info_lua.write_text(tampered, encoding="utf-8")
+
+            proc = self._run_verify_lua(tmp_root)
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 1, msg=combined)
+            self.assertIn("LrPluginInfoUrl", combined)
 
 
 if __name__ == "__main__":

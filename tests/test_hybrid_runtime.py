@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hybrid standalone binary runtime, stub CLI contract, packaging, and CI release tests (v1.1.0)."""
+"""Hybrid standalone binary runtime, stub CLI contract, packaging, and CI release tests (v1.2.0)."""
 
 from __future__ import annotations
 
@@ -28,8 +28,13 @@ GPX_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "sample_track.gpx"
 BUILD_STANDALONE_SH = REPO_ROOT / "scripts" / "build_standalone.sh"
 PACKAGE_RELEASE_SH = REPO_ROOT / "scripts" / "package_release.sh"
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+LICENSE_FILE = REPO_ROOT / "LICENSE"
+MAC_INSTALLER = REPO_ROOT / "installer" / "Install_or_Update_macOS.command"
+WIN_INSTALLER = REPO_ROOT / "installer" / "Install_or_Update_Windows.bat"
 
-EXPECTED_VERSION = "1.1.0"
+EXPECTED_VERSION = "1.2.0"
+EXPECTED_REPO_URL = "https://github.com/Inmo-Kang/timeline-geotag-lrplugin"
+EXPECTED_RELEASES_URL = "https://github.com/Inmo-Kang/timeline-geotag-lrplugin/releases"
 BINARY_PROBE_TOKEN = "TIMELINE_GEOTAG_BIN_OK"
 UNIX_EPOCH_OFFSET = 978307200  # 2001-01-01T00:00:00Z
 
@@ -413,8 +418,17 @@ class TestLuaHybridRuntimeContracts(unittest.TestCase):
                 )
 
     def test_plugin_info_provider_and_geotag_dialog_hybrid_diagnostics_wiring(self) -> None:
+        # Info.lua metadata URL
+        info_src = INFO_LUA.read_text(encoding="utf-8")
+        self.assertIn(f'LrPluginInfoUrl = "{EXPECTED_REPO_URL}"', info_src)
+
         # PluginInfoProvider.lua
         self.assertIn("PythonRunner.findRuntime(prefs, true, nil)", self.prefs_src)
+        self.assertIn(f'local RELEASES_URL = "{EXPECTED_RELEASES_URL}"', self.prefs_src)
+        self.assertIn("local function onOpenReleasesPage()", self.prefs_src)
+        self.assertIn("action = onOpenReleasesPage", self.prefs_src)
+        self.assertNotIn("LrHttp", self.prefs_src)
+        self.assertNotIn("LrSocket", self.prefs_src)
         for key in (
             "Prefs/EngineStatusBinaryBundled",
             "Prefs/EngineStatusBinaryCustom",
@@ -422,6 +436,7 @@ class TestLuaHybridRuntimeContracts(unittest.TestCase):
             "Prefs/EngineStatusPythonCustom",
             "Prefs/EngineFallbackQuarantined",
             "Prefs/EngineFallbackPermission",
+            "Prefs/OpenReleasesButton",
             "Error/BinaryQuarantined",
             "Error/BinaryPermissionDenied",
         ):
@@ -521,6 +536,52 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
             mapping[parts[1]] = parts[0]
         return mapping
 
+    def _assert_zip_root_files(
+        self,
+        zf: zipfile.ZipFile,
+        *,
+        expect_mac_installer: bool,
+        expect_win_installer: bool,
+    ) -> None:
+        names = zf.namelist()
+        top_levels = {n.split("/", 1)[0] for n in names}
+        expected_tops = {"TimelineGeotag.lrplugin", "LICENSE"}
+        if expect_mac_installer:
+            expected_tops.add("Install_or_Update_macOS.command")
+        if expect_win_installer:
+            expected_tops.add("Install_or_Update_Windows.bat")
+        self.assertEqual(top_levels, expected_tops)
+
+        # LICENSE parity + 0644
+        self.assertIn("LICENSE", names)
+        self.assertEqual(_sha256_bytes(zf.read("LICENSE")), _sha256_file(LICENSE_FILE))
+        lic_info = zf.getinfo("LICENSE")
+        self.assertEqual(lic_info.create_system, 3)
+        self.assertEqual(stat.S_IMODE(lic_info.external_attr >> 16), 0o644)
+
+        if expect_mac_installer:
+            mac_raw = zf.read("Install_or_Update_macOS.command")
+            self.assertEqual(_sha256_bytes(mac_raw), _sha256_file(MAC_INSTALLER))
+            self.assertNotIn(b"\r", mac_raw)
+            mac_info = zf.getinfo("Install_or_Update_macOS.command")
+            self.assertEqual(mac_info.create_system, 3)
+            self.assertEqual(stat.S_IMODE(mac_info.external_attr >> 16), 0o755)
+        else:
+            self.assertNotIn("Install_or_Update_macOS.command", names)
+
+        if expect_win_installer:
+            win_raw = zf.read("Install_or_Update_Windows.bat")
+            self.assertEqual(_sha256_bytes(win_raw), _sha256_file(WIN_INSTALLER))
+            self.assertIn(b"\r\n", win_raw)
+            stripped = win_raw.replace(b"\r\n", b"")
+            self.assertNotIn(b"\n", stripped)
+            self.assertNotIn(b"\r", stripped)
+            win_info = zf.getinfo("Install_or_Update_Windows.bat")
+            self.assertEqual(win_info.create_system, 3)
+            self.assertEqual(stat.S_IMODE(win_info.external_attr >> 16), 0o644)
+        else:
+            self.assertNotIn("Install_or_Update_Windows.bat", names)
+
     def test_package_lite_only_isolated(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tg_dist_lite_") as tmpdir:
             dist_dir = Path(tmpdir) / "dist"
@@ -552,6 +613,7 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
             expected_matcher_sha = _sha256_file(MATCHER_CLI)
             with zipfile.ZipFile(zip_path, "r") as zf:
                 self.assertIsNone(zf.testzip())
+                self._assert_zip_root_files(zf, expect_mac_installer=True, expect_win_installer=True)
                 names = zf.namelist()
                 self.assertIn("TimelineGeotag.lrplugin/python/matcher_cli.py", names)
                 self.assertEqual(
@@ -605,6 +667,7 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
             py_member = "TimelineGeotag.lrplugin/python/matcher_cli.py"
             with zipfile.ZipFile(zip_path, "r") as zf:
                 self.assertIsNone(zf.testzip())
+                self._assert_zip_root_files(zf, expect_mac_installer=True, expect_win_installer=False)
                 names = zf.namelist()
                 self.assertIn(mac_member, names)
                 self.assertIn(py_member, names)
@@ -625,7 +688,7 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
             tmp_root = Path(tmpdir)
             dist_dir = tmp_root / "dist"
             mock_exe = tmp_root / "matcher_cli.exe"
-            mock_exe.write_bytes(b"MZ\x90\x00MOCK_WINDOWS_STANDALONE_BINARY_V110")
+            mock_exe.write_bytes(b"MZ\x90\x00MOCK_WINDOWS_STANDALONE_BINARY_V120")
             expected_exe_sha = _sha256_file(mock_exe)
             expected_matcher_sha = _sha256_file(MATCHER_CLI)
 
@@ -661,6 +724,7 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
             py_member = "TimelineGeotag.lrplugin/python/matcher_cli.py"
             with zipfile.ZipFile(zip_path, "r") as zf:
                 self.assertIsNone(zf.testzip())
+                self._assert_zip_root_files(zf, expect_mac_installer=False, expect_win_installer=True)
                 names = zf.namelist()
                 self.assertIn(win_member, names)
                 self.assertIn(py_member, names)

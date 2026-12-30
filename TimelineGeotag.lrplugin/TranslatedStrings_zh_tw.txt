@@ -110,6 +110,7 @@
 "$$$/TimelineGeotag/Prefs/LanguageHelp=選擇「自動」以跟隨 Lightroom Classic 介面語言，或選擇任一語言立即切換。"
 "$$$/TimelineGeotag/Prefs/LanguageLabel=介面語言："
 "$$$/TimelineGeotag/Prefs/OfflineNotice=100% 離線處理，完全不連線；僅透過內建獨立二進位檔或 Python 3.9+ 標準函式庫運作。"
+"$$$/TimelineGeotag/Prefs/OpenReleasesButton=開啟發佈與更新頁面..."
 "$$$/TimelineGeotag/Prefs/PythonPathHelp=可用時自動優先使用內建獨立二進位檔，否則改用 Python 3.9+（僅標準函式庫）。僅在需要時手動指定二進位檔或 Python 路徑。"
 "$$$/TimelineGeotag/Prefs/PythonPathLabel=引擎 / Python 3 路徑（選用）："
 "$$$/TimelineGeotag/Prefs/PythonPathPlaceholder=留空以自動偵測（內建獨立二進位檔或 Python 3.9+）"

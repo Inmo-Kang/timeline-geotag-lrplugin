@@ -110,6 +110,7 @@
 "$$$/TimelineGeotag/Prefs/LanguageHelp='자동'은 Lightroom Classic 언어를 따르며, 원하는 언어를 선택하면 즉시 전환됩니다."
 "$$$/TimelineGeotag/Prefs/LanguageLabel=인터페이스 언어:"
 "$$$/TimelineGeotag/Prefs/OfflineNotice=100% 오프라인 처리. 네트워크 요청 없이 내장 독립 실행 바이너리 또는 Python 3.9+ 표준 라이브러리로만 동작합니다."
+"$$$/TimelineGeotag/Prefs/OpenReleasesButton=릴리스 및 업데이트 페이지 열기..."
 "$$$/TimelineGeotag/Prefs/PythonPathHelp=내장 독립 실행 바이너리가 있으면 우선 자동 사용하고, 없으면 Python 3.9+(표준 라이브러리)로 폴백합니다. 필요한 경우에만 바이너리 또는 Python 경로를 수동 지정하세요."
 "$$$/TimelineGeotag/Prefs/PythonPathLabel=엔진 / Python 3 경로 (선택 사항):"
 "$$$/TimelineGeotag/Prefs/PythonPathPlaceholder=비워두면 자동 탐색 (내장 바이너리 또는 Python 3.9+)"

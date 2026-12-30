@@ -110,6 +110,7 @@
 "$$$/TimelineGeotag/Prefs/LanguageHelp=Elige Automático para seguir el idioma de Lightroom Classic o selecciona un idioma para cambiar al instante."
 "$$$/TimelineGeotag/Prefs/LanguageLabel=Idioma de la interfaz:"
 "$$$/TimelineGeotag/Prefs/OfflineNotice=Procesamiento 100 % sin conexión. Sin peticiones de red; funciona mediante el binario independiente integrado o la biblioteca estándar de Python 3.9+."
+"$$$/TimelineGeotag/Prefs/OpenReleasesButton=Abrir página de lanzamientos y actualizaciones..."
 "$$$/TimelineGeotag/Prefs/PythonPathHelp=Usa automáticamente el binario independiente integrado si está disponible y recurre a Python 3.9+ (solo biblioteca estándar) como respaldo. Configura una ruta manual de binario o Python solo si es necesario."
 "$$$/TimelineGeotag/Prefs/PythonPathLabel=Ruta del motor / Python 3 (opcional):"
 "$$$/TimelineGeotag/Prefs/PythonPathPlaceholder=Dejar vacío para detección automática (binario independiente o Python 3.9+)"

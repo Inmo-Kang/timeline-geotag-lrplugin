@@ -14,6 +14,7 @@ local i18n = require "i18n"
 local PythonRunner = require "PythonRunner"
 
 local bind = LrView.bind
+local RELEASES_URL = "https://github.com/Inmo-Kang/timeline-geotag-lrplugin/releases"
 
 local function trimString(s)
     if type(s) ~= "string" then
@@ -197,6 +198,21 @@ function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
         propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusIdle")
     end
 
+    local function onOpenReleasesPage()
+        LrTasks.startAsyncTask(function()
+            local cmd
+            if WIN_ENV then
+                cmd = 'cmd /c start "" "' .. RELEASES_URL .. '" < NUL'
+            else
+                cmd = 'open "' .. RELEASES_URL .. '" < /dev/null > /dev/null 2>&1'
+            end
+            local ok, code = LrTasks.pcall(LrTasks.execute, cmd)
+            if (not ok) or (type(code) == "number" and code ~= 0) then
+                safeSetProperty("tgPythonStatus", RELEASES_URL)
+            end
+        end)
+    end
+
     return {
         {
             title = i18n.t(locale, "Prefs/SectionTitle"),
@@ -303,6 +319,18 @@ function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
 
             viewFactory:separator {
                 fill_horizontal = 1,
+            },
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = "",
+                    width = LrView.share("prefs_label_width"),
+                },
+                viewFactory:push_button {
+                    title = i18n.t(locale, "Prefs/OpenReleasesButton"),
+                    action = onOpenReleasesPage,
+                },
             },
 
             viewFactory:row {
