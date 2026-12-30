@@ -551,7 +551,7 @@ class TestVerifyLuaNegativeDetection(unittest.TestCase):
                             replaced = True
                             break
                     self.assertTrue(replaced, "Status/Ready line not found in TranslatedStrings_en.txt")
-                    en_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    en_txt.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
                     proc = self._run_verify_lua(tmp_root)
                     combined = proc.stdout + proc.stderr

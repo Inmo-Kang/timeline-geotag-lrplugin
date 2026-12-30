@@ -100,13 +100,13 @@ if exist "%TARGET_PLUGIN%" (
     for %%A in ("%TARGET_PLUGIN%") do set "TARGET_ATTR=%%~aA"
 )
 if defined TARGET_ATTR (
-    echo "%TARGET_ATTR%" | find /I "l" >NUL
+    echo "%TARGET_ATTR%" | "%SystemRoot%\System32\find.exe" /I "l" >NUL
     if not errorlevel 1 (
         echo [ERROR] Refusing to modify symbolic link or junction at target: "%TARGET_PLUGIN%"
         set "EXIT_CODE=1"
         goto :done
     )
-    echo "%TARGET_ATTR%" | find /I "d" >NUL
+    echo "%TARGET_ATTR%" | "%SystemRoot%\System32\find.exe" /I "d" >NUL
     if errorlevel 1 (
         echo [ERROR] Target exists and is not a directory: "%TARGET_PLUGIN%"
         set "EXIT_CODE=1"
@@ -115,7 +115,7 @@ if defined TARGET_ATTR (
 )
 
 rem Warn cleanly if Adobe Lightroom Classic is running
-tasklist /FI "IMAGENAME eq Lightroom.exe" 2>NUL | find /I "Lightroom.exe" >NUL
+"%SystemRoot%\System32\tasklist.exe" /FI "IMAGENAME eq Lightroom.exe" 2>NUL | "%SystemRoot%\System32\find.exe" /I "Lightroom.exe" >NUL
 if not errorlevel 1 (
     echo [WARN] Adobe Lightroom Classic ^(Lightroom.exe^) is currently running.
     echo [WARN] Close Lightroom Classic if files are locked, or restart it after this operation.
@@ -166,12 +166,11 @@ if exist "%BACKUP_PLUGIN%" (
 mkdir "%STAGING_PLUGIN%" 2>NUL
 if errorlevel 1 goto :stage_failed
 
-where robocopy >NUL 2>&1
-if not errorlevel 1 (
-    robocopy "%SOURCE_PLUGIN%" "%STAGING_PLUGIN%" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS >NUL
+if exist "%SystemRoot%\System32\robocopy.exe" (
+    "%SystemRoot%\System32\robocopy.exe" "%SOURCE_PLUGIN%" "%STAGING_PLUGIN%" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS >NUL
     if errorlevel 8 goto :stage_failed
 ) else (
-    xcopy "%SOURCE_PLUGIN%" "%STAGING_PLUGIN%\" /E /I /H /Y /Q >NUL
+    "%SystemRoot%\System32\xcopy.exe" "%SOURCE_PLUGIN%" "%STAGING_PLUGIN%\" /E /I /H /Y /Q >NUL
     if errorlevel 1 goto :stage_failed
 )
 

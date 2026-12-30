@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -82,7 +83,29 @@ def _utc_iso_to_cocoa(iso_str: str) -> float:
     return dt.timestamp() - UNIX_EPOCH_OFFSET
 
 
-def _write_mock_standalone_stub(stub_path: Path) -> None:
+def _find_bash() -> str:
+    """Resolve real bash executable (avoiding C:\\Windows\\System32\\bash.exe WSL stub on Windows)."""
+    if os.name != "nt":
+        return shutil.which("bash") or "bash"
+    candidates = [
+        Path(r"C:\Program Files\Git\bin\bash.exe"),
+        Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+    ]
+    git_exe = shutil.which("git")
+    if git_exe:
+        git_root = Path(git_exe).resolve().parent.parent
+        candidates.insert(0, git_root / "bin" / "bash.exe")
+        candidates.insert(1, git_root / "usr" / "bin" / "bash.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower():
+        return found
+    return "bash"
+
+
+def _write_mock_standalone_stub(stub_path: Path) -> Path:
     """Create an executable mock standalone binary enforcing strict binary-mode CLI args."""
     stub_source = f"""#!{sys.executable}
 import json
@@ -119,7 +142,16 @@ sys.exit(0)
 """
     stub_path.parent.mkdir(parents=True, exist_ok=True)
     stub_path.write_text(stub_source, encoding="utf-8", newline="\n")
-    os.chmod(stub_path, 0o755)
+    if os.name != "nt":
+        os.chmod(stub_path, 0o755)
+        return stub_path
+    cmd_wrapper = stub_path.with_suffix(".cmd")
+    cmd_wrapper.write_text(
+        f'@echo off\r\n"{sys.executable}" "{stub_path}" %*\r\n',
+        encoding="utf-8",
+        newline="",
+    )
+    return cmd_wrapper
 
 
 class TestMatcherCliProbeAndVersion(unittest.TestCase):
@@ -178,12 +210,12 @@ class TestStubBinaryContract(unittest.TestCase):
     def test_stub_binary_probe_real_gpx_match_and_arg_separation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tg_stub_") as tmpdir:
             tmp_root = Path(tmpdir)
-            stub = tmp_root / "bin" / "mac" / "matcher_cli"
-            _write_mock_standalone_stub(stub)
+            stub = _write_mock_standalone_stub(tmp_root / "bin" / "mac" / "matcher_cli")
+            exec_prefix = ["cmd", "/c", str(stub)] if os.name == "nt" else [str(stub)]
 
             # 1) --probe returns token + version
             probe_proc = subprocess.run(
-                [str(stub), "--probe"],
+                [*exec_prefix, "--probe"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -225,7 +257,7 @@ class TestStubBinaryContract(unittest.TestCase):
             in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
             match_proc = subprocess.run(
-                [str(stub), "--input", str(in_path), "--output", str(out_path)],
+                [*exec_prefix, "--input", str(in_path), "--output", str(out_path)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -248,7 +280,7 @@ class TestStubBinaryContract(unittest.TestCase):
             bad_out = tmp_root / "bad_out.json"
             bad_proc = subprocess.run(
                 [
-                    str(stub),
+                    *exec_prefix,
                     "-X",
                     "utf8",
                     str(MATCHER_CLI),
@@ -467,7 +499,7 @@ class TestBuildStandaloneScript(unittest.TestCase):
 
     def test_build_standalone_lite_only_exits_0(self) -> None:
         proc = subprocess.run(
-            ["bash", str(BUILD_STANDALONE_SH), "--lite-only"],
+            [_find_bash(), str(BUILD_STANDALONE_SH), "--lite-only"],
             cwd=str(REPO_ROOT),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -482,10 +514,9 @@ class TestBuildStandaloneScript(unittest.TestCase):
     def test_build_standalone_fails_closed_without_pyinstaller(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tg_nopi_") as tmpdir:
             # Isolated fake Python wrapper that reports >= 3.9 but has NO PyInstaller module
-            fake_py = Path(tmpdir) / "fake_python3"
-            fake_py.write_text(
-                f"""#!{sys.executable}
-import sys
+            fake_helper = Path(tmpdir) / "fake_python_impl.py"
+            fake_helper.write_text(
+                """import sys
 args = sys.argv[1:]
 if len(args) >= 2 and args[0] == "-m" and args[1] == "PyInstaller":
     sys.stderr.write("No module named PyInstaller\\n")
@@ -498,11 +529,20 @@ sys.exit(0)
                 encoding="utf-8",
                 newline="\n",
             )
-            os.chmod(fake_py, 0o755)
+            fake_py = Path(tmpdir) / "fake_python3"
+            py_posix = Path(sys.executable).as_posix()
+            helper_posix = fake_helper.as_posix()
+            fake_py.write_text(
+                f'#!/usr/bin/env bash\nexec "{py_posix}" "{helper_posix}" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            if os.name != "nt":
+                os.chmod(fake_py, 0o755)
 
             proc = subprocess.run(
                 [
-                    "bash",
+                    _find_bash(),
                     str(BUILD_STANDALONE_SH),
                     "--platform",
                     "mac",
@@ -587,7 +627,7 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
             dist_dir = Path(tmpdir) / "dist"
             proc = subprocess.run(
                 [
-                    "bash",
+                    _find_bash(),
                     str(PACKAGE_RELEASE_SH),
                     "--lite-only",
                     "--skip-gates",
@@ -637,7 +677,7 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
 
             proc = subprocess.run(
                 [
-                    "bash",
+                    _find_bash(),
                     str(PACKAGE_RELEASE_SH),
                     "--platform",
                     "macos",
@@ -694,7 +734,7 @@ class TestPackageReleaseScriptIsolated(unittest.TestCase):
 
             proc = subprocess.run(
                 [
-                    "bash",
+                    _find_bash(),
                     str(PACKAGE_RELEASE_SH),
                     "--platform",
                     "windows",

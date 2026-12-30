@@ -1656,7 +1656,13 @@ class TestAdversarialEdgeCases(unittest.TestCase):
     def test_special_chars_paths_filenames_and_json_ipc_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             # Directory and filenames with %1, %s, 100%, quotes '/", Spanish accents, and CJK Unicode
-            special_dir = Path(tmpdir) / 'Dir_100%_%1_%s_ó_í_ñ_\'quote\'_"dbl"_서울_東京_台北'
+            # (Windows NTFS forbids double quotes '"' in filesystem directory names)
+            dir_name = (
+                "Dir_100%_%1_%s_ó_í_ñ_'quote'_dbl_서울_東京_台北"
+                if os.name == "nt"
+                else 'Dir_100%_%1_%s_ó_í_ñ_\'quote\'_"dbl"_서울_東京_台北'
+            )
+            special_dir = Path(tmpdir) / dir_name
             special_dir.mkdir(parents=True, exist_ok=True)
 
             tl_path = special_dir / "Cronología_España_100%_ñ.json"
