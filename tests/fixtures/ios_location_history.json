@@ -1,0 +1,54 @@
+[
+  {
+    "startTime": "2026-05-02T01:00:00Z",
+    "endTime": "2026-05-02T02:00:00Z",
+    "visit": {
+      "probability": "0.92",
+      "topCandidate": {
+        "placeID": "ChIJ_SEOUL_CITY_HALL",
+        "probability": "0.92",
+        "placeLocation": "geo:37.5665,126.9780"
+      }
+    }
+  },
+  {
+    "startTime": "2026-05-02T01:20:00Z",
+    "endTime": "2026-05-02T01:40:00Z",
+    "visit": {
+      "probability": "0.55",
+      "topCandidate": {
+        "probability": "0.55",
+        "placeLocation": "geo:37.5600,126.9700;u=25"
+      }
+    }
+  },
+  {
+    "startTime": "2026-05-02T02:10:00Z",
+    "endTime": "2026-05-02T02:40:00Z",
+    "timelinePath": [
+      {
+        "point": "geo:37.5665,126.9780",
+        "durationMinutesOffsetFromStartTime": "0"
+      },
+      {
+        "point": "geo:37.5700,126.9820;u=12",
+        "durationMinutesOffsetFromStartTime": 10
+      },
+      {
+        "point": "geo:37.5740,126.9860;u=15",
+        "durationMinutesOffsetFromStartTime": "20"
+      },
+      {
+        "point": "geo:37.5780,126.9900",
+        "durationMinutesOffsetFromStartTime": 30
+      }
+    ]
+  },
+  {
+    "startTime": "2026-05-02T03:00:00Z",
+    "endTime": "2026-05-02T03:15:00Z",
+    "timelineMemory": {
+      "title": "Walk near Gwanghwamun"
+    }
+  }
+]

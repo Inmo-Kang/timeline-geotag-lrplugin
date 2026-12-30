@@ -1,0 +1,30 @@
+{
+  "locations": [
+    {
+      "latitudeE7": 315590000,
+      "longitudeE7": 354732000,
+      "accuracy": 18,
+      "altitude": -15.5,
+      "timestamp": "2026-05-01T01:00:00.5Z"
+    },
+    {
+      "latitudeE7": 315610000,
+      "longitudeE7": 354752000,
+      "accuracy": 22,
+      "altitude": -5.5,
+      "timestamp": "2026-05-01T01:02:00.123456789Z"
+    },
+    {
+      "latitudeE7": 315650000,
+      "longitudeE7": 354792000,
+      "accuracy": 180,
+      "altitude": 10.0,
+      "timestampMs": "1777600800000"
+    },
+    {
+      "latitudeE7": 315690000,
+      "longitudeE7": 354832000,
+      "timestampMs": "1777601400000"
+    }
+  ]
+}

@@ -1,0 +1,266 @@
+--[[
+PluginInfoProvider.lua
+Lightroom Classic Plug-in Manager settings section for TimelineGeotag.lrplugin.
+Provides interface language selection, manual Python 3.9+ path override,
+connection test, reset-to-auto, and offline execution notice.
+]]
+
+local LrDialogs = import "LrDialogs"
+local LrPrefs = import "LrPrefs"
+local LrTasks = import "LrTasks"
+local LrView = import "LrView"
+
+local i18n = require "i18n"
+local PythonRunner = require "PythonRunner"
+
+local bind = LrView.bind
+
+local function trimString(s)
+    if type(s) ~= "string" then
+        return ""
+    end
+    local trimmed = string.match(s, "^%s*(.-)%s*$")
+    return trimmed or ""
+end
+
+local function buildLanguageItems(locale)
+    local items = {}
+    for i = 1, #i18n.LANGUAGE_OPTIONS do
+        local opt = i18n.LANGUAGE_OPTIONS[i]
+        local title = opt.title
+        if opt.value == "auto" then
+            title = i18n.t(locale, "Prefs/LanguageAuto")
+        end
+        items[#items + 1] = {
+            title = title,
+            value = opt.value,
+        }
+    end
+    return items
+end
+
+local PluginInfoProvider = {}
+
+function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
+    local prefs = LrPrefs.prefsForPlugin()
+
+    local initialLang = (type(prefs.language) == "string" and prefs.language ~= "")
+        and prefs.language
+        or "auto"
+    local initialPyPath = (type(prefs.pythonPath) == "string") and prefs.pythonPath or ""
+
+    local locale = i18n.resolveLocale(initialLang)
+
+    propertyTable.tgLanguage = initialLang
+    propertyTable.tgPythonPath = initialPyPath
+    propertyTable.tgPythonStatus = i18n.t(locale, "Prefs/PythonStatusIdle")
+    propertyTable.tgNotTesting = true
+
+    propertyTable:addObserver("tgLanguage", function(properties, key, newValue)
+        if type(newValue) == "string" and newValue ~= "" then
+            prefs.language = newValue
+        end
+    end)
+
+    propertyTable:addObserver("tgPythonPath", function(properties, key, newValue)
+        local cleaned = trimString(newValue)
+        prefs.pythonPath = cleaned
+        PythonRunner.clearPythonCache()
+    end)
+
+    local function currentLocale()
+        return i18n.resolveLocale(prefs.language)
+    end
+
+    local function onBrowsePython()
+        local curLoc = currentLocale()
+        local chosen = LrDialogs.runOpenPanel({
+            title = i18n.t(curLoc, "Prefs/PythonPathLabel"),
+            canChooseFiles = true,
+            canChooseDirectories = false,
+            allowsMultipleSelection = false,
+        })
+        if type(chosen) == "table" and chosen[1] and chosen[1] ~= "" then
+            propertyTable.tgPythonPath = chosen[1]
+            prefs.pythonPath = chosen[1]
+            PythonRunner.clearPythonCache()
+        end
+    end
+
+    local function onTestPython()
+        if not propertyTable.tgNotTesting then
+            return
+        end
+        propertyTable.tgNotTesting = false
+
+        LrTasks.startAsyncTask(function()
+            local curLoc = currentLocale()
+            local okRun, runErr = pcall(function()
+                prefs.pythonPath = trimString(propertyTable.tgPythonPath)
+                local pyInfo, pyErr = PythonRunner.findPython(prefs, true)
+                if pyInfo then
+                    local displayPath = pyInfo.display or pyInfo.exe or ""
+                    if type(pyInfo.version) == "string" and pyInfo.version ~= "" then
+                        displayPath = displayPath .. " (Python " .. pyInfo.version .. ")"
+                    end
+                    if prefs.pythonPath == "" then
+                        propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusAuto", {
+                            path = displayPath,
+                        })
+                    else
+                        propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusOk", {
+                            path = displayPath,
+                        })
+                    end
+                else
+                    local detail = (pyErr and pyErr.error_message)
+                        or i18n.t(curLoc, "Error/PythonNotFound")
+                    propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusFail", {
+                        detail = detail,
+                    })
+                end
+            end)
+            if not okRun then
+                propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusFail", {
+                    detail = tostring(runErr),
+                })
+            end
+            propertyTable.tgNotTesting = true
+        end)
+    end
+
+    local function onResetPython()
+        local curLoc = currentLocale()
+        propertyTable.tgPythonPath = ""
+        prefs.pythonPath = ""
+        PythonRunner.clearPythonCache()
+        propertyTable.tgPythonStatus = i18n.t(curLoc, "Prefs/PythonStatusIdle")
+    end
+
+    return {
+        {
+            title = i18n.t(locale, "Prefs/SectionTitle"),
+            bind_to_object = propertyTable,
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = i18n.t(locale, "Prefs/LanguageLabel"),
+                    width = LrView.share("prefs_label_width"),
+                    alignment = "right",
+                },
+                viewFactory:popup_menu {
+                    value = bind("tgLanguage"),
+                    items = buildLanguageItems(locale),
+                    enabled = bind("tgNotTesting"),
+                },
+            },
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = "",
+                    width = LrView.share("prefs_label_width"),
+                },
+                viewFactory:static_text {
+                    title = i18n.t(locale, "Prefs/LanguageHelp"),
+                    font = "<system/small>",
+                    fill_horizontal = 1,
+                    width_in_chars = 52,
+                    height_in_lines = 2,
+                },
+            },
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = i18n.t(locale, "Prefs/PythonPathLabel"),
+                    width = LrView.share("prefs_label_width"),
+                    alignment = "right",
+                },
+                viewFactory:edit_field {
+                    value = bind("tgPythonPath"),
+                    width_in_chars = 36,
+                    fill_horizontal = 1,
+                    immediate = true,
+                    tooltip = i18n.t(locale, "Prefs/PythonPathPlaceholder"),
+                    enabled = bind("tgNotTesting"),
+                },
+                viewFactory:push_button {
+                    title = i18n.t(locale, "Prefs/BrowseButton"),
+                    enabled = bind("tgNotTesting"),
+                    action = onBrowsePython,
+                },
+            },
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = "",
+                    width = LrView.share("prefs_label_width"),
+                },
+                viewFactory:push_button {
+                    title = i18n.t(locale, "Prefs/TestPythonButton"),
+                    enabled = bind("tgNotTesting"),
+                    action = onTestPython,
+                },
+                viewFactory:push_button {
+                    title = i18n.t(locale, "Prefs/ResetPythonButton"),
+                    enabled = bind("tgNotTesting"),
+                    action = onResetPython,
+                },
+            },
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = "",
+                    width = LrView.share("prefs_label_width"),
+                },
+                viewFactory:static_text {
+                    title = bind("tgPythonStatus"),
+                    font = "<system/small>",
+                    fill_horizontal = 1,
+                    width_in_chars = 52,
+                    height_in_lines = 2,
+                },
+            },
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = "",
+                    width = LrView.share("prefs_label_width"),
+                },
+                viewFactory:static_text {
+                    title = i18n.t(locale, "Prefs/PythonPathHelp"),
+                    font = "<system/small>",
+                    fill_horizontal = 1,
+                    width_in_chars = 52,
+                    height_in_lines = 2,
+                },
+            },
+
+            viewFactory:separator {
+                fill_horizontal = 1,
+            },
+
+            viewFactory:row {
+                spacing = viewFactory:label_spacing(),
+                viewFactory:static_text {
+                    title = "",
+                    width = LrView.share("prefs_label_width"),
+                },
+                viewFactory:static_text {
+                    title = i18n.t(locale, "Prefs/OfflineNotice"),
+                    font = "<system/small/bold>",
+                    fill_horizontal = 1,
+                    width_in_chars = 52,
+                    height_in_lines = 2,
+                },
+            },
+        },
+    }
+end
+
+return PluginInfoProvider

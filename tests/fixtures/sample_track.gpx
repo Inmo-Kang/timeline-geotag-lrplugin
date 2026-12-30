@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="TimelineGeotag Test Fixture" xmlns="http://www.topografix.com/GPX/1/1">
+  <wpt lat="37.0000" lon="127.0000">
+    <ele>999.0</ele>
+    <time>2026-05-03T01:00:30Z</time>
+    <name>Ignored Waypoint</name>
+  </wpt>
+  <trk>
+    <name>Sample Mixed Altitude and Dateline Track</name>
+    <trkseg>
+      <trkpt lat="37.5000" lon="127.0000">
+        <ele>100.0</ele>
+        <time>2026-05-03T01:00:00Z</time>
+      </trkpt>
+      <trkpt lat="37.5020" lon="127.0040">
+        <ele>200.0</ele>
+        <time>2026-05-03T01:02:00Z</time>
+      </trkpt>
+      <trkpt lat="37.5040" lon="127.0080">
+        <time>2026-05-03T01:04:00Z</time>
+      </trkpt>
+      <trkpt lat="37.5060" lon="127.0120">
+        <ele>-42.0</ele>
+        <time>2026-05-03T01:06:00Z</time>
+      </trkpt>
+      <trkpt lat="37.5080" lon="127.0160">
+        <ele>-22.0</ele>
+        <time>2026-05-03T01:08:00Z</time>
+      </trkpt>
+    </trkseg>
+    <trkseg>
+      <trkpt lat="12.0000" lon="179.5000">
+        <ele>50.0</ele>
+        <time>2026-05-03T06:00:00Z</time>
+      </trkpt>
+      <trkpt lat="12.0000" lon="-179.5000">
+        <ele>70.0</ele>
+        <time>2026-05-03T06:02:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+</gpx>

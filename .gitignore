@@ -1,0 +1,22 @@
+# EGM & Orchestra working directories (never commit)
+.egm/
+.orchestra/
+
+# Distribution artifacts
+dist/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# macOS / Windows / Editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
