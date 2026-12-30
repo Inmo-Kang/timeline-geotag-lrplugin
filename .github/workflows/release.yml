@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-lite:
+    name: Verify & Build Lite Archive
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Tag, Info.lua VERSION, and ENGINE_VERSION 3-way parity
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import ast
+          import os
+          from pathlib import Path
+          import re
+          import sys
+
+          tag = os.environ["TAG_NAME"]
+          info_text = Path("TimelineGeotag.lrplugin/Info.lua").read_text(encoding="utf-8")
+          m_block = re.search(r"VERSION\s*=\s*\{([^}]*)\}", info_text, re.DOTALL)
+          if not m_block:
+              sys.stderr.write("[ERROR] VERSION table not found in Info.lua\n")
+              sys.exit(1)
+          block = m_block.group(1)
+          parts = {}
+          for field in ("major", "minor", "revision"):
+              m = re.search(rf"\b{field}\s*=\s*(\d+)\b", block)
+              if not m:
+                  sys.stderr.write(f"[ERROR] Missing '{field}' in Info.lua VERSION table\n")
+                  sys.exit(1)
+              parts[field] = m.group(1)
+          info_ver = f"{parts['major']}.{parts['minor']}.{parts['revision']}"
+
+          tree = ast.parse(Path("python/matcher_cli.py").read_text(encoding="utf-8"))
+          engine_ver = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "ENGINE_VERSION":
+                          if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                              engine_ver = node.value.value
+              elif isinstance(node, ast.AnnAssign):
+                  if isinstance(node.target, ast.Name) and node.target.id == "ENGINE_VERSION":
+                      if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                          engine_ver = node.value.value
+
+          if not engine_ver:
+              sys.stderr.write("[ERROR] ENGINE_VERSION constant not found in python/matcher_cli.py\n")
+              sys.exit(1)
+
+          expected_tag_info = f"v{info_ver}"
+          expected_tag_engine = f"v{engine_ver}"
+          if not (tag == expected_tag_info == expected_tag_engine):
+              sys.stderr.write(
+                  f"[ERROR] 3-way version mismatch: git tag={tag!r}, "
+                  f"Info.lua={expected_tag_info!r}, matcher_cli.py={expected_tag_engine!r}\n"
+              )
+              sys.exit(1)
+
+          print(f"[OK] 3-way version parity verified: {tag}")
+          PY
+
+      - name: Run verification gates
+        run: |
+          python3 scripts/build_locales.py --check
+          python3 scripts/verify_lua.py
+          python3 -m unittest discover -s tests -v
+
+      - name: Package Lite release archive
+        run: bash scripts/package_release.sh --lite-only --skip-gates
+
+      - name: Upload Lite archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-lite
+          path: dist/TimelineGeotag-v*-lite.zip
+          if-no-files-found: error
+
+  build-standalone:
+    name: Build Standalone (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+            venv_py: .venv-build/bin/python
+          - os: windows-latest
+            platform: windows
+            venv_py: .venv-build/Scripts/python.exe
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run verification gates natively
+        run: |
+          if python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>/dev/null; then
+            PY_BIN="python3"
+          else
+            PY_BIN="python"
+          fi
+          "${PY_BIN}" scripts/build_locales.py --check
+          "${PY_BIN}" scripts/verify_lua.py
+          "${PY_BIN}" -m unittest discover -s tests -v
+
+      - name: Create isolated .venv-build and install PyInstaller
+        run: |
+          if python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>/dev/null; then
+            PY_BIN="python3"
+          else
+            PY_BIN="python"
+          fi
+          "${PY_BIN}" -m venv .venv-build
+          "${{ matrix.venv_py }}" -m pip install --upgrade pip
+          "${{ matrix.venv_py }}" -m pip install "pyinstaller>=6.10,<7"
+
+      - name: Build standalone binary and run smoke tests
+        run: bash scripts/build_standalone.sh --python "${{ matrix.venv_py }}"
+
+      - name: Package standalone archive
+        run: bash scripts/package_release.sh --platform "${{ matrix.platform }}" --skip-gates
+
+      - name: Upload standalone archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/TimelineGeotag-v*-${{ matrix.platform }}.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate Checksums & Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - verify-and-lite
+      - build-standalone
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release ZIP artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          cd release-assets
+          zip_count="$(find . -maxdepth 1 -type f -name 'TimelineGeotag-v*-*.zip' | wc -l)"
+          if [[ "${zip_count}" -ne 3 ]]; then
+            echo "[ERROR] Expected 3 release ZIP archives, found ${zip_count}" >&2
+            ls -la >&2
+            exit 1
+          fi
+          LC_ALL=C ls -1 TimelineGeotag-v*-*.zip | sort | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (idempotent)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(release-assets/TimelineGeotag-v*-*.zip release-assets/SHA256SUMS.txt)
+          if [[ ${#ASSETS[@]} -ne 4 ]]; then
+            echo "[ERROR] Expected 4 release assets (3 ZIPs + SHA256SUMS.txt), found ${#ASSETS[@]}" >&2
+            exit 1
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" --title "${TAG}" --generate-notes
+          fi

@@ -28,6 +28,8 @@ import xml.etree.ElementTree as ET
 
 
 SCHEMA_VERSION = 1
+ENGINE_VERSION = "1.1.0"
+BINARY_PROBE_TOKEN = "TIMELINE_GEOTAG_BIN_OK"
 UNIX_EPOCH_OFFSET = 978307200  # 2001-01-01T00:00:00Z (Apple Cocoa epoch)
 HIGH_PRECISION_WINDOW_SEC = 300.0
 VISIT_HP_SNAP_OVERRIDE_SEC = 60.0
@@ -1534,13 +1536,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Offline GPS timeline matcher for TimelineGeotag.lrplugin",
     )
     parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Print engine healthcheck token and version, then exit 0",
+    )
+    parser.add_argument(
         "--input",
-        required=True,
+        required=False,
         help="Path to UTF-8 IPC input JSON file",
     )
     parser.add_argument(
         "--output",
-        required=True,
+        required=False,
         help="Path to UTF-8 IPC output JSON file (written atomically)",
     )
     return parser
@@ -1548,9 +1555,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entry point. Exit codes: 0=ok, 1=runtime/validation error, 2=CLI arg error."""
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = _build_arg_parser()
     try:
         args = parser.parse_args(argv)
+        if args.probe:
+            sys.stdout.write(f"{BINARY_PROBE_TOKEN}\n{ENGINE_VERSION}\n")
+            sys.stdout.flush()
+            return 0
+        if not args.input or not args.output:
+            parser.error("--input and --output are required unless --probe is specified")
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 2
         return code

@@ -2,8 +2,10 @@
 .egm/
 .orchestra/
 
-# Distribution artifacts
+# Distribution & build artifacts
 dist/
+build/
+TimelineGeotag.lrplugin/bin/
 
 # Python caches & virtual environments
 __pycache__/
@@ -11,6 +13,7 @@ __pycache__/
 *.pyo
 .pytest_cache/
 .venv/
+.venv-build/
 venv/
 
 # macOS / Windows / Editor noise

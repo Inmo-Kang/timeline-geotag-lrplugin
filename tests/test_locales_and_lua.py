@@ -115,11 +115,19 @@ class TestLocaleSSOTParity(unittest.TestCase):
 
     def test_all_six_locales_exist_and_match_keys_1_to_1(self) -> None:
         base_keys = set(self.locales["en"].keys())
-        self.assertGreaterEqual(len(base_keys), 132)
+        self.assertGreaterEqual(len(base_keys), 140)
         for required_key in (
             "Dialog/OverrideExifTzLabel",
             "Dialog/OverrideExifTzCheckbox",
             "Dialog/OverrideExifTzHelp",
+            "Error/BinaryQuarantined",
+            "Error/BinaryPermissionDenied",
+            "Prefs/EngineStatusBinaryBundled",
+            "Prefs/EngineStatusBinaryCustom",
+            "Prefs/EngineStatusPythonAuto",
+            "Prefs/EngineStatusPythonCustom",
+            "Prefs/EngineFallbackQuarantined",
+            "Prefs/EngineFallbackPermission",
         ):
             self.assertIn(required_key, base_keys)
 
@@ -461,10 +469,37 @@ class TestVerifyLuaNegativeDetection(unittest.TestCase):
         cases = [
             ('pcall(function() LrTasks.execute("x") end)', "execute"),
             ("pcall(function() catalog:batchGetRawMetadata(p, k) end)", "batchGetRawMetadata"),
+            ("pcall(function() PythonRunner.findRuntime(prefs) end)", "findRuntime"),
         ]
         for snippet, expected in cases:
             with self.subTest(snippet=snippet):
                 self._assert_lua_snippet_fails(snippet, expected)
+
+    def test_rejects_xattr_delete_in_python_runner_while_allowing_i18n_help(self) -> None:
+        # 1) Clean repo (where i18n.lua legitimately mentions `xattr -dr com.apple.quarantine`
+        #    inside localized user-guidance text) must PASS verify_lua.py.
+        i18n_text = (PLUGIN_DIR / "i18n.lua").read_text(encoding="utf-8")
+        self.assertIn("xattr -dr com.apple.quarantine", i18n_text)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = _copy_temp_repo(Path(tmpdir))
+            clean_proc = self._run_verify_lua(tmp_root)
+            self.assertEqual(clean_proc.returncode, 0, msg=clean_proc.stdout + clean_proc.stderr)
+
+            # 2) Injecting `xattr -d com.apple.quarantine` into PythonRunner.lua must FAIL.
+            runner_lua = tmp_root / "TimelineGeotag.lrplugin" / "PythonRunner.lua"
+            orig = runner_lua.read_text(encoding="utf-8")
+            injected = orig.replace(
+                "return M",
+                'local _forbidden = "xattr -d com.apple.quarantine /tmp/bin"\nreturn M',
+                1,
+            )
+            self.assertNotEqual(injected, orig)
+            runner_lua.write_text(injected, encoding="utf-8")
+
+            proc = self._run_verify_lua(tmp_root)
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 1, msg=combined)
+            self.assertIn("xattr -d", combined)
 
     def test_rejects_time_to_user_format_missing_or_wrong_is_gmt(self) -> None:
         # 1) Missing 3rd boolean argument isGMT

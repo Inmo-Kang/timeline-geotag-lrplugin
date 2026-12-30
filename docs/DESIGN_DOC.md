@@ -1,7 +1,7 @@
-# Final Specification: TimelineGeotag.lrplugin (v1.0.0)
+# Final Specification: TimelineGeotag.lrplugin (v1.1.0)
 
 *   **Author:** Inmo Kang (Elephant Architect)
-*   **Status:** Hardened & Verified (Initial EGM Goldfish + 2nd Red-Team Post-Implementation Audit & Hardening — All P0/P1/P2 Resolved)
+*   **Status:** Hardened & Verified (v1.0.0 Hardened Baseline `6db572d` + v1.1.0 EGM Goldfish 5-Stage Adversarial Review — All P0/P1/P2 Resolved)
 *   **Date:** 2026-12-30
 
 --------------------------------------------------------------------------------
@@ -10,7 +10,7 @@
 
 `TimelineGeotag.lrplugin`은 Adobe Lightroom Classic(LrC v6~v16+, macOS/Windows; 권장 v13~v16+)에서 완전 오프라인(네트워크 호출 0건)으로 Google Maps 온디바이스 타임라인(Android `Timeline.json`, iOS `location-history.json`), 구형 Google Takeout `Records.json`, 표준 `.gpx` 트랙 파일을 파싱해 사진 카탈로그에 GPS 좌표와 고도를 기록하는 5개 언어권 6종 로케일(`en`, `ko`, `es`, `ja`, `zh_cn`, `zh_tw`) 플러그인이다.
 
-아키텍처는 **경량 Lua 5.1 프론트엔드(`TimelineGeotag.lrplugin/`)**와 **Python 3.9+ 표준 라이브러리 전용 매칭 CLI 엔진(`python/matcher_cli.py`)**으로 분리되며, `locales/{en,ko,es,ja,zh_cn,zh_tw}.json`(로케일당 132키) 단일 정본에서 LrC 정적 번역(`TranslatedStrings_*.txt`)과 런타임 즉시 전환 모듈(`i18n.lua`)을 자동 생성한다.
+아키텍처는 **경량 Lua 5.1 프론트엔드(`TimelineGeotag.lrplugin/`)**와 **단일 정본 매칭 엔진(`python/matcher_cli.py`, Python 3.9+ 표준 라이브러리 전용)**으로 분리되며, v1.1.0부터 **하이브리드 런타임(PyInstaller Standalone 바이너리 우선 + 시스템 Python 3.9+ 자동 폴백)** 및 **GitHub Actions 멀티플랫폼 릴리스 파이프라인**을 제공한다. `locales/{en,ko,es,ja,zh_cn,zh_tw}.json`(v1.0.0 132키 → v1.1.0 140키) 단일 정본에서 LrC 정적 번역(`TranslatedStrings_*.txt`)과 런타임 즉시 전환 모듈(`i18n.lua`)을 자동 생성한다.
 
 ## Resolved Design Contracts (Goldfish & 2nd Red-Team Audit Hardening)
 
@@ -344,23 +344,92 @@
 
 ---
 
-## Detailed Implementation Plan — File Manifest & Batches
+### 9. v1.1.0 Hybrid Standalone Binary Runtime & Multi-Platform Release Architecture (GF-P0-1..6, GF-P1-1..4, GF-P2-1)
+
+v1.1.0은 위 Sections 1~8의 v1.0.0 확정 불변식(100% 오프라인, Lua 5.1 샌드박스 Zero `os.*`, `LrTasks.pcall` Yield-Safety, `isGMT = false`, `LocaleSafeJson.lua`, 단일 트랜잭션 Undo, 6종 로케일 1:1 정합성)을 100% 보존하면서, Python 미설치 환경에서도 압축 해제 즉시 동작하는 Standalone 바이너리 실행 계층과 멀티플랫폼 CI 릴리스 체계를 추가한다.
+
+#### 9.1 결정론적 바이너리 헬스체크 및 Windows UTF-8 스트림 방어 (`python/matcher_cli.py`)
+- **모듈 상수:**
+  - `ENGINE_VERSION = "1.1.0"`: `TimelineGeotag.lrplugin/Info.lua` `VERSION`과 1:1 일치해야 하며, `scripts/package_release.sh`, `.github/workflows/release.yml`, `tests/test_hybrid_runtime.py`가 Fail-Closed로 강제 검증한다.
+  - `BINARY_PROBE_TOKEN = "TIMELINE_GEOTAG_BIN_OK"`.
+- **Windows 비ASCII 리다이렉트 스트림 UTF-8 고정 (`GF-P0-2`):**
+  - PyInstaller `binary` 모드는 Python 인터프리터 플래그 `-X utf8`를 받지 못하며 Windows `chcp 65001`은 파일 리다이렉트 핸들 인코딩을 바꾸지 않는다. 따라서 `main()` 진입 즉시 `sys.stdout` 및 `sys.stderr`에 `reconfigure(encoding="utf-8", errors="replace")`를 적용한다.
+- **CLI `--probe` 계약:**
+  - `--probe` (`action="store_true"`) 추가, `--input`/`--output`은 `required=False`로 전환.
+  - `--probe` 지정 시 `TIMELINE_GEOTAG_BIN_OK\n1.1.0\n`을 stdout으로 출력하고 exit `0` 반환.
+  - `--probe` 미지정 상태에서 `--input` 또는 `--output` 누락 시 `parser.error(...)` 호출로 exit `2`를 반환해 v1.0.0 CLI 오류 코드 계약을 보존한다.
+
+#### 9.2 하이브리드 런타임 탐색, 명령 분리 및 macOS 진단 (`TimelineGeotag.lrplugin/PythonRunner.lua`)
+- **경로 표준화 & 번들 바이너리 해석:**
+  - 공용 `normalizePluginPath()`가 `_PLUGIN.path`에 `LrPathUtils.standardizePath` 적용 및 루트 경로 보호 하에 말미 슬래시를 제거한다.
+  - `M.resolveBundledBinary(isWindows)`: macOS/POSIX는 `<plugin>/bin/mac/matcher_cli`, Windows는 `<plugin>/bin/win/matcher_cli.exe`를 검사해 실파일 존재 시 `(binPath, nil)`, 없으면 `(nil, "not_found")` 반환.
+- **3단계 하이브리드 후보 우선순위 (`M.getRuntimeCandidates(prefs, isWindows)`):**
+  - 후보 구조체: `{ exe, args, mode = "binary" | "python", source = "custom" | "bundled" | "system", checkExists }` (중복 키: `mode .. "\0" .. exe .. "\0" .. table.concat(args, "\0")`).
+  - **Priority 0 (`source = "custom"`):** `prefs.pythonPath`가 비어 있지 않으면 소문자 basename을 판별해 `^python` / `py` / `py.exe`이면 `python` 우선 → `binary` 차선, 그 외에는 `binary` 우선 → `python` 차선으로 등록한다. 커스텀 경로 실패 시 Priority 1/2로 폴백하며, 플러그인 관리자 진단 UI에 실제 활성 `source`를 명시해 사용자가 오인하지 않게 한다.
+  - **Priority 1 (`source = "bundled"`):** `M.resolveBundledBinary(isWin)` 발견 시 `mode = "binary"`, `source = "bundled"`, `checkExists = true` 등록.
+  - **Priority 2 (`source = "system"`):** v1.0.0 검증된 시스템 Python 3.9+ 후보(`mode = "python"`, `source = "system"`) 등록.
+  - v1.0.0 하위 호환: `M.findPython(prefs, forceReprobe)`는 `M.findRuntime(prefs, forceReprobe, nil)`로 위임하고, `M.getPythonCandidates(prefs)` 및 `M.clearPythonCache()`(별칭 `M.clearRuntimeCache()`)를 유지한다.
+- **엄격한 실행 명령 분리 (`M.buildMatcherCommand`):**
+  - `runtimeInfo.mode == "binary"`: `<prefix> --input <in> --output <out> > <nullDev> 2> <err> < <nullDev>` (`-X utf8` 및 `scriptPath` 절대 주입 금지).
+  - `runtimeInfo.mode == "python"`: `<prefix> -X utf8 <scriptPath> --input <in> --output <out> > <nullDev> 2> <err> < <nullDev>`.
+  - 양쪽 모두 `wrapPlatformCommand(..., isWin)`으로 Windows `chcp 65001 >NUL &&` 래핑을 일관 적용한다.
+- **프로브, 캐시 가드 및 macOS 실패 진단 순서 (`M.findRuntime` & `diagnoseMacBinaryFailure`):**
+  - 캐시 히트 가드: `not forceReprobe and cachedRuntime ~= nil and cachedCustomPath == currentCustomPath and not (skipBinary and cachedRuntime.mode == "binary")`.
+  - macOS 전용 `diagnoseMacBinaryFailure` 실행 순서(실파일 존재 시):
+    1. **실행 권한(`+x`) 우선 검사 (`test -x`):** 권한 부재 시 `source == "bundled"`에 한해 1회 안전한 `chmod u+x` + 재프로브 시도. 여전히 실행 불가이거나 `source == "custom"`(사용자 파일 변조 금지)이면 즉시 `BINARY_PERMISSION_DENIED`를 반환하고 `xattr -p`를 생략해 원인 덮어쓰기를 방지한다(`GF-P1-1`).
+    2. **CPU 아키텍처 불일치 보호 (`bad cpu type`):** Intel Mac(`x86_64`)에서 Apple Silicon 바이너리 실행 실패 시 `nil` 진단을 반환해 거짓 `BINARY_QUARANTINED` 없이 시스템 Python으로 매끄럽게 폴백한다.
+    3. **읽기 전용 Gatekeeper 검사 (`xattr -p com.apple.quarantine`):** exit `0`이면 `BINARY_QUARANTINED` 반환. **보안 불변식:** Lua 및 빌드 스크립트 어디에서도 `xattr -d`를 절대 호출하지 않는다.
+  - **커스텀 경로 이중 트리거 차단 (`blockedCustomExes`):** `source == "custom"` 바이너리가 `BINARY_QUARANTINED` 또는 `BINARY_PERMISSION_DENIED`로 차단되면 동일 경로의 반대 모드 후보를 즉시 건너뛰어 macOS Gatekeeper 경고창 중복 팝업을 막는다.
+  - 시스템 Python이 최종 성공하고 `bundledDiagnostic ~= nil`이면 `foundRuntime.fallbackReason = bundledDiagnostic`을 첨부한다. 전체 후보 실패 시 `TEMP_WRITE_ERROR` > `bundledDiagnostic or customDiagnostic` (`BINARY_QUARANTINED` / `BINARY_PERMISSION_DENIED`, `path` 포함) > `PYTHON_NOT_FOUND` 순으로 반환한다.
+- **단일 재시도 런타임 폴백 (`M.runMatcher`):**
+  - `findRuntime` 실패 시 `errRes.path = rtErr and rtErr.path`를 최상위 필드로 승격한다(`GF-P0-3`).
+  - `mode == "binary" and source == "bundled"` 실행이 출력 파일 미생성(`outText == nil or outText == ""`) 및 `exitCode ~= 0 and exitCode ~= 2`로 실패한 경우, 최대 1회 `diagnoseMacBinaryFailure` 수집 → `clearRuntimeCache()` → `findRuntime(prefs, true, { skipBinary = true })` + `resolveMatcherScript()`로 시스템 Python 폴백 재실행을 수행한다(`GF-P0-4`). 폴백 불가 시 `launchDiag`가 있으면 `BINARY_QUARANTINED` / `BINARY_PERMISSION_DENIED`(+ `path`)를 반환한다.
+
+#### 9.3 진단 UI, 에러 번역 및 6종 로케일 동기화 (`Info.lua`, `PluginInfoProvider.lua`, `GeotagDialog.lua`, `locales/*.json`)
+- **`Info.lua`:** `VERSION = { major = 1, minor = 1, revision = 0, build = 1 }`.
+- **`PluginInfoProvider.lua`:**
+  - `LrTasks.pcall` 내부에서 `PythonRunner.findRuntime(prefs, true, nil)` 호출.
+  - `(mode, source)` 조합별 4종 활성 엔진 상태 키 표시: `Prefs/EngineStatusBinaryBundled`, `Prefs/EngineStatusBinaryCustom`, `Prefs/EngineStatusPythonAuto`, `Prefs/EngineStatusPythonCustom` (`{version}`, `{path}`).
+  - `fallbackReason` 존재 시 `Prefs/EngineFallbackQuarantined` 또는 `Prefs/EngineFallbackPermission` 1줄 추가.
+  - 실패 시 `BINARY_QUARANTINED` → `Error/BinaryQuarantined`, `BINARY_PERMISSION_DENIED` → `Error/BinaryPermissionDenied`, 그 외에는 중립화된 `Prefs/PythonStatusFail` 표시. 상태 텍스트는 `height_in_lines = 5`로 확장하고 `LrView.share("prefs_label_width")` 유지.
+- **`GeotagDialog.lua`:** `translateEngineError`에서 `result.path` 또는 `result.details.path`를 추출해 `BINARY_QUARANTINED` / `BINARY_PERMISSION_DENIED`를 6종 로케일 안내문으로 번역한다.
+- **6종 로케일 SSOT (`locales/*.json`, 132 → 140키):** 신규 8키(`Error/BinaryQuarantined`, `Error/BinaryPermissionDenied`, `Prefs/EngineStatusBinaryBundled`, `Prefs/EngineStatusBinaryCustom`, `Prefs/EngineStatusPythonAuto`, `Prefs/EngineStatusPythonCustom`, `Prefs/EngineFallbackQuarantined`, `Prefs/EngineFallbackPermission`) 추가 및 기존 6키(`Prefs/PythonPathLabel`, `Prefs/PythonPathPlaceholder`, `Prefs/PythonPathHelp`, `Prefs/PythonStatusFail`, `Prefs/TestPythonButton`, `Prefs/OfflineNotice`) 하이브리드 엔진 문구 중립화.
+
+#### 9.4 정적 검증, 격리 빌드, 100% Python 패키징 & GitHub Actions CI
+- **`.gitignore`:** `.egm/`, `.orchestra/`, `dist/`, `build/`, `TimelineGeotag.lrplugin/bin/`, `.venv-build/` 차단.
+- **`scripts/verify_lua.py`:**
+  - `YIELDING_SDK_SYMBOLS`에 `"findRuntime"` 추가.
+  - Check 14 (`check_python_runner_invariants`): `PythonRunner.lua`에 한정해 문자열 리터럴 내 `xattr -d` / `xattr -dr` 차단(`i18n.lua` 안내문 오탐 없음) 및 `resolveBundledBinary`, `buildMatcherCommand`, `findRuntime` 심볼 존재 검증.
+- **`scripts/build_standalone.sh`:**
+  - 크로스플랫폼 Python 3.9+ 탐색(`--python` / `python3` / `python`), `--lite-only` 즉시 exit `0`, PyInstaller 미설치 시 전역 `pip install` 금지(Fail-Closed exit `1` + `.venv-build` / `--lite-only` 안내).
+  - PyInstaller `--onefile --clean --noconfirm --name matcher_cli` 빌드, macOS `chmod 0755`, 라이브 2종 스모크 테스트(`--probe` + `tests/fixtures/sample_track.gpx` IPC v1 매칭 `status == "ok"`).
+- **`scripts/package_release.sh`:**
+  - `Info.lua VERSION == matcher_cli.ENGINE_VERSION` Fail-Closed 교차 검증.
+  - 외부 `zip`/`unzip`/`rsync` 의존성 0건의 **100% Python 표준 라이브러리** 스테이징·압축·검증 파이프라인 (`ZipInfo.create_system = 3`, macOS 바이너리 `0o100755 << 16`, 일반 파일 `0o100644 << 16`, `ZipFile.testzip()`, `python/matcher_cli.py` 및 바이너리 SHA-256 일치 확인, `<dist-dir>/SHA256SUMS.txt` 정렬 생성).
+  - 산출물: `TimelineGeotag-v1.1.0-lite.zip`, `TimelineGeotag-v1.1.0-macos.zip`, `TimelineGeotag-v1.1.0-windows.zip`, `SHA256SUMS.txt`.
+- **`.github/workflows/release.yml`:**
+  - 트리거: `push.tags: ["v*"]` 및 `workflow_dispatch`. 최상위 최소 권한 `permissions: contents: read`, `publish-release`만 `contents: write`.
+  - 3-Job 파이프라인: `verify-and-lite` (`ubuntu-latest`, 태그 3-way 버전 일치 + 검증 게이트 + Lite ZIP) → `build-standalone` (`macos-latest` & `windows-latest` 매트릭스, 네이티브 게이트 + `.venv-build` PyInstaller + 스모크 테스트 + 플랫폼 ZIP) → `publish-release` (3 ZIP 합류 + `SHA256SUMS.txt` 생성/검증 + `startsWith(github.ref, 'refs/tags/v')` 시 `gh release view`/`upload --clobber`/`create` 멱등 발행).
+
+---
+
+## Detailed Implementation Plan — File Manifest & Batches (v1.1.0)
 
 | Batch | File(s) | Owner / Model |
 | :--- | :--- | :--- |
-| Batch 1 (Parallel) | `locales/{en,ko,es,ja,zh_cn,zh_tw}.json`, `scripts/build_locales.py` | Worker A (`inherit`) |
-| Batch 1 (Parallel) | `python/matcher_cli.py` | Worker B (`inherit`) |
-| Batch 1 (Parallel) | `TimelineGeotag.lrplugin/LocaleSafeJson.lua`, `TimelineGeotag.lrplugin/PythonRunner.lua` | Worker C (`inherit`) |
-| Batch 2 (Sequential after Batch 1) | `TimelineGeotag.lrplugin/Info.lua`, `PluginInit.lua`, `PluginInfoProvider.lua`, `GeotagDialog.lua` + run `build_locales.py` | Worker D (`inherit`) |
-| Batch 3 (Parallel after Batch 2) | `scripts/verify_lua.py`, `scripts/package_release.sh`, `README.md` | Worker E (`inherit`) |
-| Batch 3 (Parallel after Batch 2) | `tests/fixtures/{android_timeline.json,ios_location_history.json,legacy_records.json,sample_track.gpx}`, `tests/test_matcher.py`, `tests/test_locales_and_lua.py` | Worker F (`inherit`) |
+| v1.0.0 Baseline (`6db572d`) | `locales/*.json`, `scripts/build_locales.py`, `python/matcher_cli.py`, `TimelineGeotag.lrplugin/*.lua`, `scripts/verify_lua.py`, `scripts/package_release.sh`, `tests/fixtures/*`, `tests/test_matcher.py`, `tests/test_locales_and_lua.py`, `README.md`, `docs/DESIGN_DOC.md` | Completed (`6db572d`) |
+| v1.1.0 Batch 1 (Parallel) | `python/matcher_cli.py`, `TimelineGeotag.lrplugin/Info.lua`, `TimelineGeotag.lrplugin/PythonRunner.lua` | Worker A (`inherit`) |
+| v1.1.0 Batch 1 (Parallel) | `locales/{en,ko,es,ja,zh_cn,zh_tw}.json`, `TimelineGeotag.lrplugin/PluginInfoProvider.lua`, `TimelineGeotag.lrplugin/GeotagDialog.lua` (+ `build_locales.py`) | Worker B (`inherit`) |
+| v1.1.0 Batch 1 (Parallel) | `.gitignore`, `scripts/verify_lua.py`, `scripts/build_standalone.sh`, `scripts/package_release.sh`, `.github/workflows/release.yml` | Worker C (`inherit`) |
+| v1.1.0 Batch 2 (Sequential) | `tests/test_locales_and_lua.py`, `tests/test_hybrid_runtime.py`, `README.md`, `docs/DESIGN_DOC.md` | Worker D (`inherit`) |
 
 ### Do Not Touch Boundaries
 - 전역 `~/dotfiles` 및 사용자 시스템 설정 수정 금지.
 - 원격 저장소 `git push` 금지(로컬 선별 커밋만 최종 단계에서 수행).
 
-### Verification Plan
-1. `python3 scripts/build_locales.py && python3 scripts/build_locales.py --check`
-2. `python3 -m unittest discover -s tests -v`
-3. `python3 scripts/verify_lua.py`
-4. `bash scripts/package_release.sh && unzip -t dist/TimelineGeotag-v1.0.0.zip && unzip -l dist/TimelineGeotag-v1.0.0.zip`
+### Verification Plan (v1.1.0)
+1. `python3 scripts/build_locales.py --check`
+2. `python3 scripts/verify_lua.py`
+3. `python3 -m unittest discover -s tests -v` (기존 v1.0.0 55건 + v1.1.0 하이브리드 런타임/스텁 바이너리/패키징/CI 테스트 전체 통과)
+4. `bash scripts/build_standalone.sh --lite-only`
+5. `bash scripts/package_release.sh --lite-only && unzip -t dist/TimelineGeotag-v1.1.0-lite.zip && cat dist/SHA256SUMS.txt`

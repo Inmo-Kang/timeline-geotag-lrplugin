@@ -610,8 +610,15 @@ local function translateEngineError(locale, result, errMsg, state)
     local detail = (type(result) == "table" and type(result.error_message) == "string" and result.error_message ~= "")
         and result.error_message
         or tostring(errMsg or "")
+    local errPath = (type(result) == "table" and type(result.path) == "string" and result.path ~= "" and result.path)
+        or (type(result) == "table" and type(result.details) == "table" and type(result.details.path) == "string" and result.details.path)
+        or ""
 
-    if code == "SCRIPT_NOT_FOUND" then
+    if code == "BINARY_QUARANTINED" then
+        return i18n.t(locale, "Error/BinaryQuarantined", { path = errPath })
+    elseif code == "BINARY_PERMISSION_DENIED" then
+        return i18n.t(locale, "Error/BinaryPermissionDenied", { path = errPath })
+    elseif code == "SCRIPT_NOT_FOUND" then
         return i18n.t(locale, "Error/MatcherScriptMissing")
     elseif code == "PYTHON_NOT_FOUND" then
         return i18n.t(locale, "Error/PythonNotFound")

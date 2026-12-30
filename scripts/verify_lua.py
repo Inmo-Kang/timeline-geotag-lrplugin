@@ -29,7 +29,10 @@ Checks performed on all TimelineGeotag.lrplugin/*.lua files, TranslatedStrings_*
      state-machine & key parity verification.
  13. SSOT anti-drift check: python/matcher_cli.py must exist and no duplicate copy may
      exist at TimelineGeotag.lrplugin/python/matcher_cli.py.
- 14. Optional `luac -p` bytecode syntax check if `luac` is installed in PATH.
+ 14. PythonRunner.lua hybrid runtime invariants: forbids `xattr -d` / `xattr -dr`
+     in string literals (never strip Gatekeeper quarantine in executable code) and
+     verifies `resolveBundledBinary`, `buildMatcherCommand`, and `findRuntime` exist.
+ 15. Optional `luac -p` bytecode syntax check if `luac` is installed in PATH.
 """
 
 from __future__ import annotations
@@ -72,7 +75,14 @@ YIELDING_SDK_SYMBOLS: Set[str] = {
     "sleep",
     "runMatcher",
     "findPython",
+    "findRuntime",
 }
+XATTR_DELETE_RE = re.compile(r"\bxattr\s+-[a-zA-Z]*d", re.IGNORECASE)
+PYTHON_RUNNER_REQUIRED_SYMBOLS: Tuple[str, ...] = (
+    "resolveBundledBinary",
+    "buildMatcherCommand",
+    "findRuntime",
+)
 ZSTRING_CARET_ALLOWED: Set[str] = {"^", "n", "r", "t", "[", "]", "{", "}", "'"}
 OPEN_TO_CLOSE: Dict[str, str] = {"(": ")", "{": "}", "[": "]"}
 CLOSE_TO_OPEN: Dict[str, str] = {")": "(", "}": "{", "]": "["}
@@ -766,6 +776,37 @@ def check_offline_invariant(tokens: Sequence[Token]) -> List[str]:
                 f"line {tok.line}: external network module '{tok.value}' is strictly forbidden "
                 f"(100% offline invariant)"
             )
+    return errors
+
+
+def check_python_runner_invariants(filename: str, tokens: Sequence[Token]) -> List[str]:
+    """Enforce v1.1.0 hybrid runtime & Gatekeeper security invariants on PythonRunner.lua."""
+    if filename != "PythonRunner.lua":
+        return []
+
+    errors: List[str] = []
+    ident_names: Set[str] = set()
+
+    for tok in tokens:
+        if tok.kind == "IDENT":
+            ident_names.add(tok.value)
+        elif tok.kind == "STRING":
+            if (
+                "xattr -d" in tok.value.lower()
+                or "xattr -dr" in tok.value.lower()
+                or XATTR_DELETE_RE.search(tok.value) is not None
+            ):
+                errors.append(
+                    f"line {tok.line}: PythonRunner.lua must NEVER invoke 'xattr -d' / 'xattr -dr' "
+                    f"to strip macOS Gatekeeper quarantine attributes (read-only 'xattr -p' only)"
+                )
+
+    for sym in PYTHON_RUNNER_REQUIRED_SYMBOLS:
+        if sym not in ident_names:
+            errors.append(
+                f"PythonRunner.lua missing required v1.1.0 hybrid runtime symbol '{sym}'"
+            )
+
     return errors
 
 
@@ -1490,6 +1531,7 @@ def verify_repo(repo_root: Path) -> Tuple[bool, List[str]]:
         file_errors.extend(check_locale_numeric_safety(rel_name, tokens))
         file_errors.extend(check_lrc_sdk_invariants(rel_name, tokens))
         file_errors.extend(check_offline_invariant(tokens))
+        file_errors.extend(check_python_runner_invariants(rel_name, tokens))
 
         if luac_path:
             file_errors.extend(run_luac_check(luac_path, lua_file))

@@ -1,11 +1,13 @@
 --[[
 PythonRunner.lua
-Cross-platform (macOS / Windows) Python 3.9+ discovery and safe file-based JSON IPC
-runner for TimelineGeotag.lrplugin.
+Cross-platform (macOS / Windows) hybrid runtime discovery (Standalone Binary first,
+System Python 3.9+ fallback) and safe file-based JSON IPC runner for
+TimelineGeotag.lrplugin.
 
 Security & Offline Guarantees:
 - Zero external network calls (no HTTP/network modules are imported or invoked).
 - User timeline file paths are passed strictly inside UTF-8 in.json, never as CLI args.
+- macOS Gatekeeper quarantine attributes are inspected read-only (never stripped).
 - All temporary files (probe/in/out/err) are guaranteed to be removed via
   LrFunctionContext cleanup handlers wrapped in safeCall.
 ]]
@@ -22,6 +24,7 @@ local M = {}
 
 local PROBE_TOKEN = "TIMELINE_GEOTAG_PY_OK"
 local PROBE_CODE = "import sys; print('TIMELINE_GEOTAG_PY_OK' if sys.version_info >= (3, 9) else 'OLD'); print(sys.version.split()[0])"
+local BINARY_PROBE_TOKEN = "TIMELINE_GEOTAG_BIN_OK"
 local STDERR_MAX_LEN = 1000
 
 local WINDOWS_FALLBACK_TEMP_DIRS = {
@@ -32,8 +35,8 @@ local WINDOWS_FALLBACK_TEMP_DIRS = {
     "C:\\Temp",
 }
 
--- Module-level cache for discovered Python candidate
-local cachedPython = nil
+-- Module-level cache for discovered runtime candidate
+local cachedRuntime = nil
 local cachedCustomPath = nil
 
 --------------------------------------------------------------------------------
@@ -194,6 +197,174 @@ local function wrapPlatformCommand(innerCmd, isWin)
     return innerCmd
 end
 
+local function normalizePluginPath()
+    local pluginPath = (_PLUGIN and _PLUGIN.path) or ""
+    if pluginPath == "" then
+        return nil, "Plugin path (_PLUGIN.path) is unavailable"
+    end
+
+    local clean = pluginPath
+    if LrPathUtils and type(LrPathUtils.standardizePath) == "function" then
+        local okStd, stdPath = safeCall(LrPathUtils.standardizePath, pluginPath)
+        if okStd and type(stdPath) == "string" and stdPath ~= "" then
+            clean = stdPath
+        end
+    end
+
+    while #clean > 1 and not string.match(clean, "^[A-Za-z]:[/\\]$") do
+        local lastCh = string.sub(clean, -1)
+        if lastCh == "/" or lastCh == "\\" then
+            clean = string.sub(clean, 1, -2)
+        else
+            break
+        end
+    end
+
+    return clean, nil
+end
+
+local function formatDiagnosticErrorMessage(diag)
+    if not diag then
+        return "Standalone binary failed to launch."
+    end
+    if diag.code == "BINARY_QUARANTINED" then
+        return "Standalone binary is blocked by macOS Gatekeeper (com.apple.quarantine): "
+            .. tostring(diag.path or "")
+    end
+    return "Standalone binary lacks execute permission (+x): "
+        .. tostring(diag.path or "")
+end
+
+local function probeBinaryCandidate(cand, isWin, activeProbePaths)
+    local probePath, allocErr = allocateTempProbePath(LrUUID.generateUUID(), isWin)
+    if not probePath then
+        return false, nil, nil, nil, allocErr
+    end
+    activeProbePaths[#activeProbePaths + 1] = probePath
+
+    local prefix = buildCandidatePrefix(cand, isWin)
+    local nullDev = isWin and "NUL" or "/dev/null"
+    local innerCmd = prefix
+        .. " --probe > "
+        .. M.shellQuote(probePath, isWin)
+        .. " 2>&1 < "
+        .. nullDev
+    local cmd = wrapPlatformCommand(innerCmd, isWin)
+
+    local exitCode = LrTasks.execute(cmd)
+    local output = readTextFile(probePath) or ""
+    safeDeleteFile(probePath)
+
+    local hasToken = (exitCode == 0)
+        and (string.find(output, BINARY_PROBE_TOKEN, 1, true) ~= nil)
+    if hasToken then
+        local version = string.match(output, "(%d+%.%d+%.%d+)")
+        return true, version, exitCode, output, nil
+    end
+
+    return false, nil, exitCode, output, nil
+end
+
+local function probePythonCandidate(cand, isWin, activeProbePaths)
+    local probePath, allocErr = allocateTempProbePath(LrUUID.generateUUID(), isWin)
+    if not probePath then
+        return false, nil, nil, nil, allocErr
+    end
+    activeProbePaths[#activeProbePaths + 1] = probePath
+
+    local prefix = buildCandidatePrefix(cand, isWin)
+    local nullDev = isWin and "NUL" or "/dev/null"
+    local innerCmd = prefix
+        .. " -X utf8 -c "
+        .. M.shellQuote(PROBE_CODE, isWin)
+        .. " > "
+        .. M.shellQuote(probePath, isWin)
+        .. " 2>&1 < "
+        .. nullDev
+    local cmd = wrapPlatformCommand(innerCmd, isWin)
+
+    local exitCode = LrTasks.execute(cmd)
+    local output = readTextFile(probePath) or ""
+    safeDeleteFile(probePath)
+
+    local hasToken = (exitCode == 0)
+        and (string.find(output, PROBE_TOKEN, 1, true) ~= nil)
+    if hasToken then
+        local version = string.match(output, "(%d+%.%d+%.%d+)")
+        return true, version, exitCode, output, nil
+    end
+
+    return false, nil, exitCode, output, nil
+end
+
+-- macOS-only binary failure diagnostics:
+--   1. Execute permission (+x) check first; for bundled binary only, attempt one safe
+--      chmod u+x + re-probe. If still not executable (or custom path), return
+--      BINARY_PERMISSION_DENIED immediately and skip xattr inspection.
+--   2. CPU architecture mismatch check ("bad cpu type") to avoid false-positive
+--      quarantine errors on Intel Mac x86_64 hosts.
+--   3. Read-only Gatekeeper quarantine check via xattr -p com.apple.quarantine.
+local function diagnoseMacBinaryFailure(exePath, source, probeOutput, exitCode, probeFn)
+    if type(exePath) ~= "string" or exePath == "" then
+        return false, nil, nil, exitCode, probeOutput, nil
+    end
+    if LrFileUtils.exists(exePath) ~= "file" then
+        return false, nil, nil, exitCode, probeOutput, nil
+    end
+
+    local quotedExe = M.shellQuote(exePath, false)
+    local curOutput = probeOutput or ""
+    local curExitCode = exitCode
+
+    local testExecCode = LrTasks.execute("test -x " .. quotedExe .. " < /dev/null")
+    if testExecCode ~= 0 then
+        local permissionRepaired = false
+        if source == "bundled" and type(probeFn) == "function" then
+            local chmodCode = LrTasks.execute("chmod u+x " .. quotedExe .. " < /dev/null")
+            if chmodCode == 0 then
+                local reprobeOk, reprobeVer, reprobeExit, reprobeOut, reprobeFatal = probeFn()
+                if reprobeFatal then
+                    return false, nil, nil, reprobeExit, reprobeOut, reprobeFatal
+                end
+                if reprobeOk then
+                    return true, nil, reprobeVer, reprobeExit, reprobeOut, nil
+                end
+                curExitCode = reprobeExit
+                curOutput = reprobeOut or ""
+                local retestExecCode = LrTasks.execute("test -x " .. quotedExe .. " < /dev/null")
+                if retestExecCode == 0 then
+                    permissionRepaired = true
+                end
+            end
+        end
+
+        if not permissionRepaired then
+            return false, {
+                code = "BINARY_PERMISSION_DENIED",
+                path = exePath,
+                exit_code = curExitCode,
+            }, nil, curExitCode, curOutput, nil
+        end
+    end
+
+    if string.find(string.lower(curOutput), "bad cpu type", 1, true) ~= nil then
+        return false, nil, nil, curExitCode, curOutput, nil
+    end
+
+    local qCode = LrTasks.execute(
+        "xattr -p com.apple.quarantine " .. quotedExe .. " > /dev/null 2>&1 < /dev/null"
+    )
+    if qCode == 0 then
+        return false, {
+            code = "BINARY_QUARANTINED",
+            path = exePath,
+            exit_code = curExitCode,
+        }, nil, curExitCode, curOutput, nil
+    end
+
+    return false, nil, nil, curExitCode, curOutput, nil
+end
+
 --------------------------------------------------------------------------------
 -- Public API
 --------------------------------------------------------------------------------
@@ -218,27 +389,28 @@ function M.shellQuote(arg, isWindows)
     end
 end
 
+function M.resolveBundledBinary(isWindows)
+    local clean = normalizePluginPath()
+    if not clean then
+        return nil, "not_found"
+    end
+
+    local isWin = isWindowsPlatform(isWindows)
+    local binDir = LrPathUtils.child(clean, "bin")
+    local platformDir = LrPathUtils.child(binDir, isWin and "win" or "mac")
+    local binPath = LrPathUtils.child(platformDir, isWin and "matcher_cli.exe" or "matcher_cli")
+
+    if LrFileUtils.exists(binPath) == "file" then
+        return binPath, nil
+    end
+
+    return nil, "not_found"
+end
+
 function M.resolveMatcherScript()
-    local pluginPath = (_PLUGIN and _PLUGIN.path) or ""
-    if pluginPath == "" then
-        return nil, "Plugin path (_PLUGIN.path) is unavailable"
-    end
-
-    local clean = pluginPath
-    if LrPathUtils and type(LrPathUtils.standardizePath) == "function" then
-        local okStd, stdPath = safeCall(LrPathUtils.standardizePath, pluginPath)
-        if okStd and type(stdPath) == "string" and stdPath ~= "" then
-            clean = stdPath
-        end
-    end
-
-    while #clean > 1 and not string.match(clean, "^[A-Za-z]:[/\\]$") do
-        local lastCh = string.sub(clean, -1)
-        if lastCh == "/" or lastCh == "\\" then
-            clean = string.sub(clean, 1, -2)
-        else
-            break
-        end
+    local clean, pathErr = normalizePluginPath()
+    if not clean then
+        return nil, pathErr or "Plugin path (_PLUGIN.path) is unavailable"
     end
 
     local bundledDir = LrPathUtils.child(clean, "python")
@@ -259,16 +431,17 @@ function M.resolveMatcherScript()
     return nil, "matcher_cli.py not found in plugin directory or parent repository"
 end
 
-function M.getPythonCandidates(prefs)
+function M.getRuntimeCandidates(prefs, isWindows)
+    local isWin = isWindowsPlatform(isWindows)
     local candidates = {}
     local seen = {}
 
-    local function addCandidate(exe, args, checkExists)
+    local function addCandidate(exe, args, mode, source, checkExists)
         if type(exe) ~= "string" or exe == "" then
             return
         end
         local argList = args or {}
-        local key = exe .. "\0" .. table.concat(argList, "\0")
+        local key = mode .. "\0" .. exe .. "\0" .. table.concat(argList, "\0")
         if seen[key] then
             return
         end
@@ -276,11 +449,13 @@ function M.getPythonCandidates(prefs)
         candidates[#candidates + 1] = {
             exe = exe,
             args = argList,
+            mode = mode,
+            source = source,
             checkExists = checkExists == true,
         }
     end
 
-    -- 1st priority: user-configured prefs.pythonPath
+    -- Priority 0: user-configured prefs.pythonPath
     local customPath = ""
     if type(prefs) == "table" and type(prefs.pythonPath) == "string" then
         customPath = trimString(prefs.pythonPath)
@@ -288,51 +463,128 @@ function M.getPythonCandidates(prefs)
     if customPath ~= "" then
         local hasPathSep = (string.find(customPath, "/", 1, true) ~= nil)
             or (string.find(customPath, "\\", 1, true) ~= nil)
-        addCandidate(customPath, {}, hasPathSep)
+        local baseName = string.lower(string.match(customPath, "([^/\\]+)$") or customPath)
+        local looksLikePython = (string.match(baseName, "^python") ~= nil)
+            or (baseName == "py")
+            or (baseName == "py.exe")
+
+        if looksLikePython then
+            addCandidate(customPath, {}, "python", "custom", hasPathSep)
+            addCandidate(customPath, {}, "binary", "custom", hasPathSep)
+        else
+            addCandidate(customPath, {}, "binary", "custom", hasPathSep)
+            addCandidate(customPath, {}, "python", "custom", hasPathSep)
+        end
     end
 
-    if WIN_ENV then
-        addCandidate("py", { "-3" }, false)
-        addCandidate("python3", {}, false)
-        addCandidate("python", {}, false)
+    -- Priority 1: bundled standalone binary
+    local bundledBin = M.resolveBundledBinary(isWin)
+    if bundledBin then
+        addCandidate(bundledBin, {}, "binary", "bundled", true)
+    end
+
+    -- Priority 2: system Python 3.9+ candidates (v1.0.0 fallback)
+    if isWin then
+        addCandidate("py", { "-3" }, "python", "system", false)
+        addCandidate("python3", {}, "python", "system", false)
+        addCandidate("python", {}, "python", "system", false)
     else
-        -- macOS (MAC_ENV) and POSIX fallback
-        addCandidate("/opt/homebrew/bin/python3", {}, true)
-        addCandidate("/usr/local/bin/python3", {}, true)
-        addCandidate("/Library/Frameworks/Python.framework/Versions/Current/bin/python3", {}, true)
-        addCandidate("/usr/bin/python3", {}, true)
-        addCandidate("python3", {}, false)
+        addCandidate("/opt/homebrew/bin/python3", {}, "python", "system", true)
+        addCandidate("/usr/local/bin/python3", {}, "python", "system", true)
+        addCandidate("/Library/Frameworks/Python.framework/Versions/Current/bin/python3", {}, "python", "system", true)
+        addCandidate("/usr/bin/python3", {}, "python", "system", true)
+        addCandidate("python3", {}, "python", "system", false)
     end
 
     return candidates
 end
 
-function M.clearPythonCache()
-    cachedPython = nil
+function M.getPythonCandidates(prefs)
+    local allCandidates = M.getRuntimeCandidates(prefs, nil)
+    local pyCandidates = {}
+    for i = 1, #allCandidates do
+        if allCandidates[i].mode == "python" then
+            pyCandidates[#pyCandidates + 1] = allCandidates[i]
+        end
+    end
+    return pyCandidates
+end
+
+function M.buildMatcherCommand(runtimeInfo, scriptPath, inPath, outPath, errPath, isWindows)
+    local isWin = isWindowsPlatform(isWindows)
+    local prefix = buildCandidatePrefix(runtimeInfo, isWin)
+    local nullDev = isWin and "NUL" or "/dev/null"
+    local innerCmd
+
+    if runtimeInfo and runtimeInfo.mode == "binary" then
+        innerCmd = prefix
+            .. " --input "
+            .. M.shellQuote(inPath, isWin)
+            .. " --output "
+            .. M.shellQuote(outPath, isWin)
+            .. " > "
+            .. nullDev
+            .. " 2> "
+            .. M.shellQuote(errPath, isWin)
+            .. " < "
+            .. nullDev
+    else
+        innerCmd = prefix
+            .. " -X utf8 "
+            .. M.shellQuote(scriptPath, isWin)
+            .. " --input "
+            .. M.shellQuote(inPath, isWin)
+            .. " --output "
+            .. M.shellQuote(outPath, isWin)
+            .. " > "
+            .. nullDev
+            .. " 2> "
+            .. M.shellQuote(errPath, isWin)
+            .. " < "
+            .. nullDev
+    end
+
+    return wrapPlatformCommand(innerCmd, isWin)
+end
+
+function M.clearRuntimeCache()
+    cachedRuntime = nil
     cachedCustomPath = nil
 end
 
-function M.findPython(prefs, forceReprobe)
+function M.clearPythonCache()
+    M.clearRuntimeCache()
+end
+
+function M.findRuntime(prefs, forceReprobe, options)
     local currentCustomPath = ""
     if type(prefs) == "table" and type(prefs.pythonPath) == "string" then
         currentCustomPath = trimString(prefs.pythonPath)
     end
+    local skipBinary = type(options) == "table" and options.skipBinary == true
 
-    if not forceReprobe and cachedPython ~= nil and cachedCustomPath == currentCustomPath then
-        return cachedPython, nil
+    if not forceReprobe
+        and cachedRuntime ~= nil
+        and cachedCustomPath == currentCustomPath
+        and not (skipBinary and cachedRuntime.mode == "binary")
+    then
+        return cachedRuntime, nil
     end
 
-    cachedPython = nil
+    cachedRuntime = nil
     cachedCustomPath = nil
 
     local isWin = isWindowsPlatform(nil)
-    local candidates = M.getPythonCandidates(prefs)
+    local candidates = M.getRuntimeCandidates(prefs, isWin)
     local attempts = {}
 
-    local foundCandidate = nil
+    local foundRuntime = nil
     local probeFatalErr = nil
+    local bundledDiagnostic = nil
+    local customDiagnostic = nil
+    local blockedCustomExes = {}
 
-    LrFunctionContext.callWithContext("TimelineGeotag.findPython", function(context)
+    LrFunctionContext.callWithContext("TimelineGeotag.findRuntime", function(context)
         local activeProbePaths = {}
         context:addCleanupHandler(function()
             for i = 1, #activeProbePaths do
@@ -344,43 +596,85 @@ function M.findPython(prefs, forceReprobe)
             local cand = candidates[i]
             local display = formatCandidateDisplay(cand)
 
-            if cand.checkExists and LrFileUtils.exists(cand.exe) ~= "file" then
+            if skipBinary and cand.mode == "binary" then
                 attempts[#attempts + 1] = {
                     candidate = display,
+                    mode = cand.mode,
+                    source = cand.source,
+                    skipped = true,
+                    reason = "skip_binary",
+                }
+            elseif cand.source == "custom" and blockedCustomExes[cand.exe] then
+                attempts[#attempts + 1] = {
+                    candidate = display,
+                    mode = cand.mode,
+                    source = cand.source,
+                    skipped = true,
+                    reason = "custom_binary_blocked",
+                }
+            elseif cand.checkExists and LrFileUtils.exists(cand.exe) ~= "file" then
+                attempts[#attempts + 1] = {
+                    candidate = display,
+                    mode = cand.mode,
+                    source = cand.source,
                     skipped = true,
                     reason = "not_found",
                 }
-            else
-                local probePath, allocErr = allocateTempProbePath(LrUUID.generateUUID(), isWin)
-                if not probePath then
-                    probeFatalErr = allocErr
+            elseif cand.mode == "binary" then
+                local ok, version, exitCode, output, fatalErr = probeBinaryCandidate(
+                    cand,
+                    isWin,
+                    activeProbePaths
+                )
+                if fatalErr then
+                    probeFatalErr = fatalErr
                     break
                 end
-                activeProbePaths[#activeProbePaths + 1] = probePath
 
-                local prefix = buildCandidatePrefix(cand, isWin)
-                local nullInput = isWin and "NUL" or "/dev/null"
-                local innerCmd = prefix
-                    .. " -X utf8 -c "
-                    .. M.shellQuote(PROBE_CODE, isWin)
-                    .. " > "
-                    .. M.shellQuote(probePath, isWin)
-                    .. " 2>&1 < "
-                    .. nullInput
-                local cmd = wrapPlatformCommand(innerCmd, isWin)
+                if not ok and not isWin then
+                    local reprobeOk, diag, reprobeVer, reprobeExit, reprobeOut, reprobeFatal =
+                        diagnoseMacBinaryFailure(
+                            cand.exe,
+                            cand.source,
+                            output,
+                            exitCode,
+                            function()
+                                return probeBinaryCandidate(cand, isWin, activeProbePaths)
+                            end
+                        )
+                    if reprobeFatal then
+                        probeFatalErr = reprobeFatal
+                        break
+                    end
+                    if reprobeOk then
+                        ok = true
+                        version = reprobeVer
+                        exitCode = reprobeExit
+                        output = reprobeOut
+                    elseif diag ~= nil then
+                        exitCode = reprobeExit
+                        output = reprobeOut
+                        if cand.source == "bundled" and bundledDiagnostic == nil then
+                            bundledDiagnostic = diag
+                        elseif cand.source == "custom" then
+                            if customDiagnostic == nil then
+                                customDiagnostic = diag
+                            end
+                            if diag.code == "BINARY_QUARANTINED"
+                                or diag.code == "BINARY_PERMISSION_DENIED"
+                            then
+                                blockedCustomExes[cand.exe] = true
+                            end
+                        end
+                    end
+                end
 
-                local exitCode = LrTasks.execute(cmd)
-                local output = readTextFile(probePath) or ""
-                safeDeleteFile(probePath)
-
-                local hasToken = (exitCode == 0)
-                    and (string.find(output, PROBE_TOKEN, 1, true) ~= nil)
-
-                if hasToken then
-                    local version = string.match(output, "(%d+%.%d+%.%d+)")
-                    foundCandidate = {
+                if ok then
+                    foundRuntime = {
                         exe = cand.exe,
                         args = cand.args,
+                        mode = cand.mode,
+                        source = cand.source,
                         checkExists = cand.checkExists,
                         display = display,
                         version = version,
@@ -389,18 +683,54 @@ function M.findPython(prefs, forceReprobe)
                 else
                     attempts[#attempts + 1] = {
                         candidate = display,
+                        mode = cand.mode,
+                        source = cand.source,
                         exit_code = exitCode,
-                        output = truncateText(output, 200),
+                        output = truncateText(output or "", 200),
+                    }
+                end
+            else
+                local ok, version, exitCode, output, fatalErr = probePythonCandidate(
+                    cand,
+                    isWin,
+                    activeProbePaths
+                )
+                if fatalErr then
+                    probeFatalErr = fatalErr
+                    break
+                end
+
+                if ok then
+                    foundRuntime = {
+                        exe = cand.exe,
+                        args = cand.args,
+                        mode = cand.mode,
+                        source = cand.source,
+                        checkExists = cand.checkExists,
+                        display = display,
+                        version = version,
+                    }
+                    break
+                else
+                    attempts[#attempts + 1] = {
+                        candidate = display,
+                        mode = cand.mode,
+                        source = cand.source,
+                        exit_code = exitCode,
+                        output = truncateText(output or "", 200),
                     }
                 end
             end
         end
     end)
 
-    if foundCandidate then
-        cachedPython = foundCandidate
+    if foundRuntime then
+        if foundRuntime.source == "system" and bundledDiagnostic ~= nil then
+            foundRuntime.fallbackReason = bundledDiagnostic
+        end
+        cachedRuntime = foundRuntime
         cachedCustomPath = currentCustomPath
-        return foundCandidate, nil
+        return foundRuntime, nil
     end
 
     if probeFatalErr then
@@ -411,33 +741,53 @@ function M.findPython(prefs, forceReprobe)
         }
     end
 
+    local primaryDiag = bundledDiagnostic or customDiagnostic
+    if primaryDiag ~= nil then
+        return nil, {
+            error_code = primaryDiag.code,
+            error_message = formatDiagnosticErrorMessage(primaryDiag),
+            path = primaryDiag.path,
+            attempts = attempts,
+        }
+    end
+
     return nil, {
         error_code = "PYTHON_NOT_FOUND",
-        error_message = "Python 3.9+ executable was not found.",
+        error_message = "No working standalone binary or Python 3.9+ executable was found.",
         attempts = attempts,
     }
 end
 
+function M.findPython(prefs, forceReprobe)
+    return M.findRuntime(prefs, forceReprobe, nil)
+end
+
 function M.runMatcher(payload, prefs)
-    local scriptPath, scriptErr = M.resolveMatcherScript()
-    if not scriptPath then
+    local runtimeInfo, rtErr = M.findRuntime(prefs, false, nil)
+    if not runtimeInfo then
         local errRes = {
             status = "error",
-            error_code = "SCRIPT_NOT_FOUND",
-            error_message = scriptErr or "matcher_cli.py not found",
+            error_code = (rtErr and rtErr.error_code) or "PYTHON_NOT_FOUND",
+            error_message = (rtErr and rtErr.error_message)
+                or "No working standalone binary or Python 3.9+ executable was found.",
+            path = rtErr and rtErr.path,
+            details = rtErr,
         }
         return errRes, errRes.error_message
     end
 
-    local pythonInfo, pyErr = M.findPython(prefs, false)
-    if not pythonInfo then
-        local errRes = {
-            status = "error",
-            error_code = (pyErr and pyErr.error_code) or "PYTHON_NOT_FOUND",
-            error_message = (pyErr and pyErr.error_message) or "Python 3.9+ executable was not found.",
-            details = pyErr,
-        }
-        return errRes, errRes.error_message
+    local scriptPath = nil
+    if runtimeInfo.mode ~= "binary" then
+        local scriptErr
+        scriptPath, scriptErr = M.resolveMatcherScript()
+        if not scriptPath then
+            local errRes = {
+                status = "error",
+                error_code = "SCRIPT_NOT_FOUND",
+                error_message = scriptErr or "matcher_cli.py not found",
+            }
+            return errRes, errRes.error_message
+        end
     end
 
     local encodeOk, encodedOrErr = pcall(LocaleSafeJson.encode, payload)
@@ -491,27 +841,73 @@ function M.runMatcher(payload, prefs)
         outPath = LrPathUtils.child(tempDir, "tg_out_" .. runId .. ".json")
         errPath = LrPathUtils.child(tempDir, "tg_err_" .. runId .. ".txt")
 
-        local prefix = buildCandidatePrefix(pythonInfo, isWin)
-        local nullDev = isWin and "NUL" or "/dev/null"
-        local innerCmd = prefix
-            .. " -X utf8 "
-            .. M.shellQuote(scriptPath, isWin)
-            .. " --input "
-            .. M.shellQuote(inPath, isWin)
-            .. " --output "
-            .. M.shellQuote(outPath, isWin)
-            .. " > "
-            .. nullDev
-            .. " 2> "
-            .. M.shellQuote(errPath, isWin)
-            .. " < "
-            .. nullDev
-        local cmd = wrapPlatformCommand(innerCmd, isWin)
-
+        local cmd = M.buildMatcherCommand(runtimeInfo, scriptPath, inPath, outPath, errPath, isWin)
         local exitCode = LrTasks.execute(cmd)
 
         local outText = readTextFile(outPath)
         local errText = readTextFile(errPath)
+
+        -- Single deterministic runtime launch-failure fallback (bundled binary -> System Python)
+        if runtimeInfo.mode == "binary"
+            and runtimeInfo.source == "bundled"
+            and (outText == nil or outText == "")
+            and exitCode ~= 0
+            and exitCode ~= 2
+        then
+            local launchDiag = nil
+            if not isWin then
+                local _, diag = diagnoseMacBinaryFailure(
+                    runtimeInfo.exe,
+                    runtimeInfo.source,
+                    errText or "",
+                    exitCode,
+                    nil
+                )
+                launchDiag = diag
+            end
+
+            M.clearRuntimeCache()
+            local fallbackRuntime = M.findRuntime(prefs, true, { skipBinary = true })
+            local fallbackScriptPath = nil
+            if fallbackRuntime then
+                fallbackScriptPath = M.resolveMatcherScript()
+            end
+
+            if fallbackRuntime and fallbackScriptPath then
+                if launchDiag ~= nil then
+                    fallbackRuntime.fallbackReason = launchDiag
+                    cachedRuntime = fallbackRuntime
+                end
+                safeDeleteFile(outPath)
+                safeDeleteFile(errPath)
+
+                local fallbackCmd = M.buildMatcherCommand(
+                    fallbackRuntime,
+                    fallbackScriptPath,
+                    inPath,
+                    outPath,
+                    errPath,
+                    isWin
+                )
+                exitCode = LrTasks.execute(fallbackCmd)
+                outText = readTextFile(outPath)
+                errText = readTextFile(errPath)
+            elseif launchDiag ~= nil then
+                local stderrSummary = truncateText(errText or "", STDERR_MAX_LEN)
+                local errMsg = formatDiagnosticErrorMessage(launchDiag)
+                finalResult = {
+                    status = "error",
+                    error_code = launchDiag.code,
+                    error_message = errMsg,
+                    path = launchDiag.path,
+                    exit_code = exitCode,
+                    stderr = stderrSummary,
+                }
+                finalErr = errMsg
+                return
+            end
+        end
+
         local stderrSummary = truncateText(errText or "", STDERR_MAX_LEN)
 
         if outText and outText ~= "" then

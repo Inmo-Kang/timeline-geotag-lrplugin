@@ -107,27 +107,77 @@ function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
                     rawPath = trimString(propertyTable.tgPythonPath)
                 end)
                 prefs.pythonPath = rawPath
-                local pyInfo, pyErr = PythonRunner.findPython(prefs, true)
-                if pyInfo then
-                    local displayPath = pyInfo.display or pyInfo.exe or ""
-                    if type(pyInfo.version) == "string" and pyInfo.version ~= "" then
-                        displayPath = displayPath .. " (Python " .. pyInfo.version .. ")"
-                    end
-                    if prefs.pythonPath == "" then
-                        safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusAuto", {
+                local rtInfo, rtErr = PythonRunner.findRuntime(prefs, true, nil)
+                if rtInfo then
+                    local displayPath = rtInfo.display or rtInfo.exe or ""
+                    local ver = (type(rtInfo.version) == "string" and rtInfo.version ~= "")
+                        and rtInfo.version
+                        or "?"
+                    local statusText
+                    if rtInfo.mode == "binary" then
+                        if rtInfo.source == "bundled" then
+                            statusText = i18n.t(curLoc, "Prefs/EngineStatusBinaryBundled", {
+                                version = ver,
+                                path = displayPath,
+                            })
+                        else
+                            statusText = i18n.t(curLoc, "Prefs/EngineStatusBinaryCustom", {
+                                version = ver,
+                                path = displayPath,
+                            })
+                        end
+                    elseif rtInfo.source == "custom" then
+                        statusText = i18n.t(curLoc, "Prefs/EngineStatusPythonCustom", {
+                            version = ver,
                             path = displayPath,
+                        })
+                    else
+                        statusText = i18n.t(curLoc, "Prefs/EngineStatusPythonAuto", {
+                            version = ver,
+                            path = displayPath,
+                        })
+                    end
+
+                    if type(rtInfo.fallbackReason) == "table" then
+                        local fbCode = rtInfo.fallbackReason.code
+                        local fbPath = (type(rtInfo.fallbackReason.path) == "string")
+                            and rtInfo.fallbackReason.path
+                            or ""
+                        if fbCode == "BINARY_QUARANTINED" then
+                            statusText = statusText .. "\n" .. i18n.t(curLoc, "Prefs/EngineFallbackQuarantined", {
+                                path = fbPath,
+                            })
+                        elseif fbCode == "BINARY_PERMISSION_DENIED" then
+                            statusText = statusText .. "\n" .. i18n.t(curLoc, "Prefs/EngineFallbackPermission", {
+                                path = fbPath,
+                            })
+                        end
+                    end
+
+                    safeSetProperty("tgPythonStatus", statusText)
+                else
+                    local errCode = (type(rtErr) == "table" and type(rtErr.error_code) == "string")
+                        and rtErr.error_code
+                        or ""
+                    local errPath = (type(rtErr) == "table" and type(rtErr.path) == "string")
+                        and rtErr.path
+                        or ""
+                    if errCode == "BINARY_QUARANTINED" then
+                        safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Error/BinaryQuarantined", {
+                            path = errPath,
+                        }))
+                    elseif errCode == "BINARY_PERMISSION_DENIED" then
+                        safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Error/BinaryPermissionDenied", {
+                            path = errPath,
                         }))
                     else
-                        safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusOk", {
-                            path = displayPath,
+                        local detail = (type(rtErr) == "table" and type(rtErr.error_message) == "string" and rtErr.error_message ~= "")
+                            and rtErr.error_message
+                            or i18n.t(curLoc, "Error/PythonNotFound")
+                        safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusFail", {
+                            detail = detail,
                         }))
                     end
-                else
-                    local detail = (pyErr and pyErr.error_message)
-                        or i18n.t(curLoc, "Error/PythonNotFound")
-                    safeSetProperty("tgPythonStatus", i18n.t(curLoc, "Prefs/PythonStatusFail", {
-                        detail = detail,
-                    }))
                 end
             end)
             if not okRun then
@@ -232,7 +282,7 @@ function PluginInfoProvider.sectionsForTopOfDialog(viewFactory, propertyTable)
                     font = "<system/small>",
                     fill_horizontal = 1,
                     width_in_chars = 52,
-                    height_in_lines = 2,
+                    height_in_lines = 5,
                 },
             },
 
